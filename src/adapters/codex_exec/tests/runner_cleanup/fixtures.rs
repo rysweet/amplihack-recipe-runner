@@ -105,6 +105,7 @@ impl Adapter for Scripted {
         _: &str,
         _: Option<&str>,
         _: Option<u64>,
+        _extra_env: &std::collections::HashMap<String, String>,
     ) -> anyhow::Result<String> {
         self.state
             .event(format!("agent:{}", prompt.lines().next().unwrap_or("")));

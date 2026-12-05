@@ -77,6 +77,7 @@ impl Adapter for Workers {
         _: &str,
         _: Option<&str>,
         _: Option<u64>,
+        _extra_env: &std::collections::HashMap<String, String>,
     ) -> anyhow::Result<String> {
         self.scripted.state.event(format!("agent:{prompt}"));
         if prompt == "fence" {

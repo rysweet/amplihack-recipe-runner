@@ -891,6 +891,26 @@ fn apply_contract_env(child_env: &mut HashMap<String, String>, contract_env: &[(
     }
 }
 
+/// Add a step's `env` map (#228) to an agent child's environment.
+///
+/// Called right after the inherited environment has been built and filtered
+/// by the `--env-allow` allowlist, so a pair named here reaches the child
+/// whether or not the allowlist names it, and before the runner's own
+/// variables, which are set afterwards. Every pair is checked again with
+/// [`crate::models::check_step_env`], because an [`super::AgentLaunch`] can
+/// be built without the parser: a pair the parser would not accept fails the
+/// step and is never set.
+fn apply_step_env(
+    child_env: &mut HashMap<String, String>,
+    step_env: &HashMap<String, String>,
+) -> Result<(), anyhow::Error> {
+    for (name, value) in step_env {
+        crate::models::check_step_env(name, value).map_err(anyhow::Error::msg)?;
+        child_env.insert(name.clone(), value.clone());
+    }
+    Ok(())
+}
+
 impl CLISubprocessAdapter {
     pub fn new() -> Self {
         // Use AMPLIHACK_AGENT_BINARY env var if set, otherwise default to "claude"
@@ -1309,6 +1329,7 @@ impl CLISubprocessAdapter {
     /// When `timeout` is `Some(secs)`, the agent process is killed after the
     /// given number of seconds.  Without a timeout the step runs until the
     /// underlying CLI process exits on its own.
+    #[cfg(test)]
     fn execute_agent_step_impl(
         &self,
         prompt: &str,
@@ -1317,7 +1338,15 @@ impl CLISubprocessAdapter {
         working_dir: &str,
         timeout: Option<u64>,
     ) -> Result<String, anyhow::Error> {
-        self.launch_agent_process(prompt, system_prompt, model, working_dir, timeout, &[])
+        self.launch_agent_process(
+            prompt,
+            system_prompt,
+            model,
+            working_dir,
+            timeout,
+            &[],
+            &HashMap::new(),
+        )
     }
 
     /// Internal: spawn an agent process, placing `contract_env` on its
@@ -1329,6 +1358,10 @@ impl CLISubprocessAdapter {
     /// filtered, and before it is measured against the argument/environment
     /// budget, so they are covered by that budget and cannot be confused with
     /// an inherited value.
+    ///
+    /// `step_env` holds the step's `env` map (#228). [`apply_step_env`] adds
+    /// it at the same point, before the runner's own variables.
+    #[allow(clippy::too_many_arguments)]
     fn launch_agent_process(
         &self,
         prompt: &str,
@@ -1337,16 +1370,18 @@ impl CLISubprocessAdapter {
         working_dir: &str,
         timeout: Option<u64>,
         contract_env: &[(&str, &str)],
+        step_env: &HashMap<String, String>,
     ) -> Result<String, anyhow::Error> {
         // SR-10: `model` is rendered from RecipeContext after #219, so it is
         // untrusted data. Log its presence and length only, never its text.
         log::debug!(
             "launch_agent_process: prompt_len={}, has_system_prompt={}, model_len={:?}, \
-             contract_vars={}",
+             contract_vars={}, step_env_vars={}",
             prompt.len(),
             system_prompt.is_some(),
             model.map(str::len),
-            contract_env.len()
+            contract_env.len(),
+            step_env.len()
         );
         // Resolve the actual working directory for the agent.
         // Use the recipe's working_dir so agents operate against the real repo,
@@ -1387,6 +1422,7 @@ impl CLISubprocessAdapter {
 
         if self.cli == "codex" {
             let mut child_env = Self::build_child_env_with(self.env_allow.as_deref());
+            apply_step_env(&mut child_env, step_env)?;
             child_env.insert("AMPLIHACK_AGENT_BINARY".into(), self.cli.clone());
             apply_contract_env(&mut child_env, contract_env);
             let child_env = bounded_env(&child_env)?;
@@ -1481,6 +1517,7 @@ impl CLISubprocessAdapter {
             &resolved_cwd,
             timeout,
             contract_env,
+            step_env,
         );
         #[cfg(unix)]
         let result = super::codex_exec::finish_resources(result, cancellation.close());
@@ -1497,6 +1534,7 @@ impl CLISubprocessAdapter {
         resolved_cwd: &Path,
         timeout: Option<u64>,
         contract_env: &[(&str, &str)],
+        step_env: &HashMap<String, String>,
     ) -> Result<String, anyhow::Error> {
         // Own the private prompt and output files until all attempts finish.
         // The agent process itself runs from the resolved repo cwd.
@@ -1509,6 +1547,7 @@ impl CLISubprocessAdapter {
         let full_prompt = format!("{}{}", prompt, NON_INTERACTIVE_FOOTER);
 
         let mut child_env = Self::build_child_env_with(self.env_allow.as_deref());
+        apply_step_env(&mut child_env, step_env)?;
         // Ensure nested agent steps inherit the same agent binary preference
         child_env.insert("AMPLIHACK_AGENT_BINARY".to_string(), self.cli.clone());
         apply_contract_env(&mut child_env, contract_env);
@@ -1881,6 +1920,7 @@ impl Adapter for CLISubprocessAdapter {
         working_dir: &str,
         model: Option<&str>,
         timeout: Option<u64>,
+        extra_env: &HashMap<String, String>,
     ) -> Result<String, anyhow::Error> {
         // SR-10: see `launch_agent_process` — length and presence only.
         log::debug!(
@@ -1889,7 +1929,15 @@ impl Adapter for CLISubprocessAdapter {
             model.map(str::len),
             timeout
         );
-        self.execute_agent_step_impl(prompt, system_prompt, model, working_dir, timeout)
+        self.launch_agent_process(
+            prompt,
+            system_prompt,
+            model,
+            working_dir,
+            timeout,
+            &[],
+            extra_env,
+        )
     }
 
     /// Launch an agent step with its per-step contract (#219) on the child
@@ -1909,6 +1957,7 @@ impl Adapter for CLISubprocessAdapter {
             &launch.working_dir,
             launch.timeout,
             &launch.contract_env(),
+            &launch.env,
         )
     }
 

@@ -82,6 +82,7 @@ impl Adapter for RecordingAdapter {
         _working_dir: &str,
         _model: Option<&str>,
         _timeout: Option<u64>,
+        _extra_env: &std::collections::HashMap<String, String>,
     ) -> Result<String, anyhow::Error> {
         self.agent_calls.fetch_add(1, Ordering::SeqCst);
         for pat in &self.fail_patterns {
@@ -1072,6 +1073,7 @@ fn test_unavailable_adapter_fails_gracefully() {
             _: &str,
             _: Option<&str>,
             _: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> Result<String, anyhow::Error> {
             Ok("".into())
         }
@@ -2189,6 +2191,7 @@ impl Adapter for RecoverySuccessAdapter {
         _: &str,
         _: Option<&str>,
         _: Option<u64>,
+        _extra_env: &std::collections::HashMap<String, String>,
     ) -> Result<String, anyhow::Error> {
         Ok("I fixed the issue. STATUS: COMPLETE".to_string())
     }
@@ -2225,6 +2228,7 @@ impl Adapter for RecoveryFailAdapter {
         _: &str,
         _: Option<&str>,
         _: Option<u64>,
+        _extra_env: &std::collections::HashMap<String, String>,
     ) -> Result<String, anyhow::Error> {
         Ok("I cannot fix this, the data is corrupt".to_string())
     }

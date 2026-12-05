@@ -24,6 +24,7 @@ impl Adapter for MockAdapter {
         _working_dir: &str,
         _model: Option<&str>,
         _timeout: Option<u64>,
+        _extra_env: &std::collections::HashMap<String, String>,
     ) -> Result<String, anyhow::Error> {
         if prompt.contains("JSON") || prompt.contains("json") || prompt.contains("analyze") {
             Ok(
@@ -75,6 +76,7 @@ impl Adapter for FailOnExitAdapter {
         _: &str,
         _: Option<&str>,
         _: Option<u64>,
+        _extra_env: &std::collections::HashMap<String, String>,
     ) -> Result<String, anyhow::Error> {
         Ok(format!("[mock-agent] {}", &prompt[..prompt.len().min(100)]))
     }

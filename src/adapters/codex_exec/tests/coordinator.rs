@@ -202,6 +202,7 @@ fn combined_cancellation_blocks_continuation_json_repair_and_recovery() {
             _: &str,
             _: Option<&str>,
             _: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> anyhow::Result<String> {
             self.0.fetch_add(1, Ordering::SeqCst);
             let status = Command::new("/bin/sh")

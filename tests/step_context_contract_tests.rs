@@ -1250,6 +1250,7 @@ mod adapter {
             _working_dir: &str,
             _model: Option<&str>,
             _timeout: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> Result<String, anyhow::Error> {
             panic!("the runner must call the launch method, not the legacy one");
         }
@@ -1308,6 +1309,7 @@ mod adapter {
             _working_dir: &str,
             model: Option<&str>,
             _timeout: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> Result<String, anyhow::Error> {
             self.calls
                 .lock()

@@ -242,6 +242,72 @@ pub struct Step {
     /// restriction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Launch settings for the program that runs an agent step.
+    ///
+    /// Each pair is added to the agent child's environment exactly as written,
+    /// with no template rendering. The field is honoured on agent steps only;
+    /// a bash or sub-recipe step does not pass it on. Every pair must pass
+    /// [`check_step_env`], which the parser applies when the recipe loads, so
+    /// the field cannot set `PATH`, `HOME`, a credential or a variable the
+    /// runner sets itself.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub env: HashMap<String, String>,
+}
+
+/// The prefix every name in a step's `env` map must begin with.
+pub const STEP_ENV_PREFIX: &str = "AMPLIHACK_";
+
+/// `AMPLIHACK_` variables that the runner sets on an agent child itself.
+///
+/// A step's `env` map may not set one of these: each holds the runner's own
+/// account of the session tree or the step, and a recipe that could overwrite
+/// one could, for example, lift the nesting limit for every agent beneath it.
+const RUNNER_OWNED_ENV_NAMES: &[&str] = &[
+    "AMPLIHACK_AGENT_BINARY",
+    "AMPLIHACK_SESSION_DEPTH",
+    "AMPLIHACK_MAX_DEPTH",
+    "AMPLIHACK_MAX_SESSIONS",
+    "AMPLIHACK_TREE_ID",
+];
+
+/// Names beginning with this prefix belong to the runner's recovery protocol.
+const RUNNER_OWNED_ENV_PREFIX: &str = "AMPLIHACK_RECOVERY_";
+
+/// Check one pair from a step's `env` map.
+///
+/// The name must begin with [`STEP_ENV_PREFIX`], continue after it, hold no
+/// `=` and no NUL, and not be a variable the runner sets on an agent child
+/// itself: the session-tree variables, `AMPLIHACK_AGENT_BINARY`, the per-step
+/// contract variables and the recovery variables. The value must hold no NUL,
+/// which no environment can carry. Returns the reason a pair is not accepted.
+pub fn check_step_env(name: &str, value: &str) -> Result<(), String> {
+    trace!("check_step_env: name_len={}", name.len());
+    let shown = diagnostic_identifier(name);
+    if !name.starts_with(STEP_ENV_PREFIX) || name.len() == STEP_ENV_PREFIX.len() {
+        return Err(format!(
+            "env variable '{shown}' is not accepted; every name must begin with \
+             '{STEP_ENV_PREFIX}' and continue after it"
+        ));
+    }
+    if name.contains(['=', '\0']) {
+        return Err(format!(
+            "env variable '{shown}' is not accepted; a name may not hold '=' or NUL"
+        ));
+    }
+    let runner_owned = RUNNER_OWNED_ENV_NAMES.contains(&name)
+        || crate::adapters::CONTRACT_ENV_NAMES.contains(&name)
+        || name.starts_with(RUNNER_OWNED_ENV_PREFIX);
+    if runner_owned {
+        return Err(format!(
+            "env variable '{shown}' is not accepted; the runner sets it on an agent child itself"
+        ));
+    }
+    if value.contains('\0') {
+        return Err(format!(
+            "env variable '{shown}' is not accepted; its value holds NUL"
+        ));
+    }
+    Ok(())
 }
 
 /// How much context an agent step is started with.
@@ -613,6 +679,7 @@ mod tests {
             model: None,
             context_mode: None,
             effort: None,
+            env: HashMap::new(),
         };
         // Explicit type overrides all field-based inference
         assert_eq!(step.effective_type(), StepType::Bash);
@@ -645,6 +712,7 @@ mod tests {
             model: None,
             context_mode: None,
             effort: None,
+            env: HashMap::new(),
         };
         assert_eq!(step.effective_type(), StepType::Recipe);
     }
@@ -676,6 +744,7 @@ mod tests {
             model: None,
             context_mode: None,
             effort: None,
+            env: HashMap::new(),
         };
         assert_eq!(step.effective_type(), StepType::Agent);
     }
@@ -707,6 +776,7 @@ mod tests {
             model: None,
             context_mode: None,
             effort: None,
+            env: HashMap::new(),
         };
         assert_eq!(step.effective_type(), StepType::Agent);
     }
@@ -738,6 +808,7 @@ mod tests {
             model: None,
             context_mode: None,
             effort: None,
+            env: HashMap::new(),
         };
         // command + prompt → Bash (prompt alone would be Agent, but command presence wins)
         assert_eq!(step.effective_type(), StepType::Bash);
@@ -770,6 +841,7 @@ mod tests {
             model: None,
             context_mode: None,
             effort: None,
+            env: HashMap::new(),
         };
         assert_eq!(step.effective_type(), StepType::Bash);
     }

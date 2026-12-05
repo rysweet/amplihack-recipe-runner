@@ -119,6 +119,7 @@ fn owned_fault_worker() {
                 root.path().to_str().unwrap(),
                 None,
                 Some(1),
+                &Default::default(),
             );
             reaped(launcher());
             if mode == 17 {

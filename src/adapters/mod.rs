@@ -10,6 +10,7 @@ pub(crate) use codex_exec::{CleanupFailure, Interruption};
 
 use crate::adapters::env_spill::{MAX_ARG_STRLEN, env_pair_bytes};
 use crate::models::StepContextMode;
+use std::collections::HashMap;
 use std::fmt;
 
 /// Names the step that an agent launch is acting for.
@@ -92,6 +93,12 @@ pub struct AgentLaunch {
     pub step_id: String,
     /// The step's timeout in seconds, when it set one.
     pub timeout: Option<u64>,
+    /// The step's `env` map, as written in the recipe.
+    ///
+    /// An adapter adds each pair to the agent child's environment after any
+    /// allow-list filter. The parser has already checked every pair with
+    /// [`crate::models::check_step_env`]; empty for a step without `env`.
+    pub env: HashMap<String, String>,
 }
 
 impl AgentLaunch {
@@ -185,6 +192,7 @@ impl fmt::Debug for AgentLaunch {
             .field("has_effort", &self.effort.is_some())
             .field("context_mode", &self.context_mode)
             .field("timeout", &self.timeout)
+            .field("env_len", &self.env.len())
             .finish()
     }
 }
@@ -198,9 +206,14 @@ pub trait Adapter: Sync {
     /// The optional `timeout` (in seconds) kills the agent process if it exceeds
     /// the duration. Without a timeout, agent steps run until completion.
     ///
+    /// `extra_env` holds the step's `env` map: `AMPLIHACK_` launch settings
+    /// that the adapter adds to the agent child's environment after any
+    /// allow-list filter, as written. It is empty for a step without `env`.
+    ///
     /// This is the forwarding path for [`Adapter::execute_agent_launch`]'s
     /// default body, and it drops the per-step contract fields — effort, the
     /// context mode and the step id — because its signature cannot carry them.
+    /// The step's `env` map is forwarded as `extra_env`.
     /// The runner calls `execute_agent_launch`; an adapter that wants the
     /// contract overrides that method instead of this one. The two collapse
     /// into one signature at the next compatibility break.
@@ -214,6 +227,7 @@ pub trait Adapter: Sync {
         working_dir: &str,
         model: Option<&str>,
         timeout: Option<u64>,
+        extra_env: &HashMap<String, String>,
     ) -> Result<String, anyhow::Error>;
 
     /// Execute an agent step described by a resolved [`AgentLaunch`].
@@ -231,6 +245,7 @@ pub trait Adapter: Sync {
             &launch.working_dir,
             launch.model.as_deref(),
             launch.timeout,
+            &launch.env,
         )
     }
 
@@ -272,6 +287,7 @@ mod tests {
             context_mode: None,
             step_id: "step".to_string(),
             timeout: None,
+            env: HashMap::new(),
         }
     }
 

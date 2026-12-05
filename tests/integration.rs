@@ -43,6 +43,7 @@ impl Adapter for MockAdapter {
         _working_dir: &str,
         _model: Option<&str>,
         _timeout: Option<u64>,
+        _extra_env: &std::collections::HashMap<String, String>,
     ) -> Result<String, anyhow::Error> {
         // Find matching response
         for (pattern, response) in &self.responses {
@@ -507,6 +508,7 @@ steps:
             _w: &str,
             _model: Option<&str>,
             _timeout: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> Result<String, anyhow::Error> {
             Ok("ok".to_string())
         }
@@ -658,6 +660,7 @@ impl Adapter for RealBashAdapter {
         _working_dir: &str,
         _model: Option<&str>,
         _timeout: Option<u64>,
+        _extra_env: &std::collections::HashMap<String, String>,
     ) -> Result<String, anyhow::Error> {
         Ok("mock agent response".to_string())
     }
@@ -858,6 +861,7 @@ fn test_model_parameter_passed_to_adapter() {
             _working_dir: &str,
             model: Option<&str>,
             _: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> Result<String, anyhow::Error> {
             self.captured_models
                 .lock()
