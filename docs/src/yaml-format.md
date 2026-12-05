@@ -64,6 +64,7 @@ step.
 | `model`             | string          | no       | —       | Model override for agent steps (e.g. `haiku`, `sonnet`), rendered as a template |
 | `context_mode`      | string          | no       | —       | Agent steps only; the one accepted value is `minimal`, which asks the launcher to start the step lightweight (see below) |
 | `effort`            | string          | no       | —       | Reasoning-effort hint, rendered as a template and passed to the launcher verbatim (see below) |
+| `env`               | map of strings  | no       | `{}`    | Agent steps only; `AMPLIHACK_` launch settings added to the agent's environment as written (see below) |
 | `recipe`            | string          | no       | —       | Sub-recipe name (recipe steps)                           |
 | `recovery_on_failure` | bool            | no       | `false` | Attempt agentic recovery if sub-recipe fails (see below) |
 | `context`           | map             | no       | —       | Context overrides passed to sub-recipe                   |
@@ -489,6 +490,48 @@ re-executes on the next resume.
 For the launch contract in full — the step identifier the runner also passes,
 which launches carry what, and what step records show — see the
 [Step context contract](step-context-contract.md).
+
+## Launch Settings for an Agent Step (`env`)
+
+`env` passes named settings to the program that runs one agent step. Each
+name and value is added to that program's environment exactly as written:
+
+```yaml
+- id: long-review
+  type: agent
+  prompt: "Review the design in {{design_doc}}"
+  env:
+    AMPLIHACK_EXAMPLE_SETTING: "1h"
+```
+
+Every name must begin with `AMPLIHACK_`. The runner does not load a recipe
+that sets any other name, and the error gives the step and the variable:
+
+```
+Error: Failed to parse recipe: Invalid recipe: Step 'long-review': env variable 'PATH' is not accepted; every name must begin with 'AMPLIHACK_' and continue after it
+```
+
+The variables the runner sets on an agent itself are also not accepted:
+`AMPLIHACK_AGENT_BINARY`, `AMPLIHACK_SESSION_DEPTH`, `AMPLIHACK_MAX_DEPTH`,
+`AMPLIHACK_MAX_SESSIONS`, `AMPLIHACK_TREE_ID`, the three step contract
+variables and any name beginning with `AMPLIHACK_RECOVERY_`. A value must be a
+string; quote a number or a word such as `true`.
+
+Values are not rendered. `"{{chosen}}"` reaches the program as the eleven
+characters `{{chosen}}`.
+
+The pairs are added after the `--env-allow` filter, so a step's own settings
+reach its agent whether or not the allowlist includes them. They are added to
+that step's agent alone: the next agent step starts without them, and the JSON
+repair retry of the same step starts with them.
+
+`env` has no effect on a bash step or a recipe step. The name rule applies to
+every step, so a bash step that sets `PATH` here is rejected at load in the
+same way.
+
+A step without `env` runs exactly as before, and its recovery fingerprint is
+unchanged. Adding, changing or removing `env` changes the step definition that
+recovery fingerprints, so the step runs again on the next resume.
 
 ---
 

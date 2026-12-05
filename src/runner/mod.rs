@@ -53,6 +53,9 @@ struct ResolvedLaunch {
     model: Option<String>,
     effort: Option<String>,
     context_mode: Option<StepContextMode>,
+    /// The step's `env` map (#228), as written and never rendered. Empty for
+    /// any step that is not an agent step, which does not pass it on.
+    env: HashMap<String, String>,
 }
 
 /// Render `raw` with `ctx`, trim it, and treat an empty result as absent.
@@ -107,6 +110,11 @@ impl ResolvedLaunch {
                 .context_mode
                 .as_deref()
                 .and_then(StepContextMode::parse),
+            env: if step.effective_type() == StepType::Agent {
+                step.env.clone()
+            } else {
+                HashMap::new()
+            },
         })
     }
 
@@ -133,6 +141,7 @@ impl ResolvedLaunch {
             context_mode,
             step_id: step_id.to_string(),
             timeout: None,
+            env: self.env.clone(),
         }
     }
 }
@@ -1501,6 +1510,7 @@ impl<A: Adapter> RecipeRunner<A> {
                         context_mode: launch.context_mode,
                         step_id: step.id.clone(),
                         timeout: step.timeout,
+                        env: launch.env.clone(),
                     })
                     .map_err(|e| {
                         self.terminal.observe(&e);
@@ -2496,6 +2506,7 @@ mod tests {
             _working_dir: &str,
             _model: Option<&str>,
             _timeout: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> Result<String, anyhow::Error> {
             if prompt.starts_with("Sub-recipe '") {
                 return Ok("STATUS: COMPLETE".to_string());
@@ -2539,6 +2550,7 @@ mod tests {
             _working_dir: &str,
             _model: Option<&str>,
             _timeout: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> Result<String, anyhow::Error> {
             anyhow::bail!("agent execution is not used by this test")
         }
@@ -2691,6 +2703,7 @@ mod tests {
             _working_dir: &str,
             model: Option<&str>,
             _timeout: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> Result<String, anyhow::Error> {
             self.0.lock().unwrap().push(model.map(str::to_string));
             if prompt == "ordinary failure" {
@@ -2868,6 +2881,7 @@ steps:
             _working_dir: &str,
             _model: Option<&str>,
             _timeout: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> Result<String, anyhow::Error> {
             self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok("agent".to_string())
@@ -3215,6 +3229,7 @@ steps:
             _working_dir: &str,
             _model: Option<&str>,
             _timeout: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> Result<String, anyhow::Error> {
             Ok("agent output\n".to_string())
         }
@@ -3288,6 +3303,7 @@ steps:
             _working_dir: &str,
             _model: Option<&str>,
             timeout: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> Result<String, anyhow::Error> {
             if let Some(secs) = timeout {
                 anyhow::bail!("Agent step timed out after {}s", secs);

@@ -23,9 +23,10 @@ impl Adapter for PairedCleanup {
         wd: &str,
         model: Option<&str>,
         timeout: Option<u64>,
+        extra_env: &std::collections::HashMap<String, String>,
     ) -> anyhow::Result<String> {
         self.scripted
-            .execute_agent_step(prompt, agent, system, mode, wd, model, timeout)
+            .execute_agent_step(prompt, agent, system, mode, wd, model, timeout, extra_env)
     }
     fn execute_bash_step(
         &self,

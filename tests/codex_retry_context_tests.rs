@@ -28,6 +28,7 @@ impl Adapter for RecordingAdapter {
         cwd: &str,
         model: Option<&str>,
         timeout: Option<u64>,
+        _extra_env: &std::collections::HashMap<String, String>,
     ) -> anyhow::Result<String> {
         let mut calls = self.0.lock().unwrap();
         calls.push(Call {
@@ -121,6 +122,7 @@ impl Adapter for OutputAdapter {
         _: &str,
         _: Option<&str>,
         _: Option<u64>,
+        _extra_env: &std::collections::HashMap<String, String>,
     ) -> anyhow::Result<String> {
         Ok(self.0.clone())
     }

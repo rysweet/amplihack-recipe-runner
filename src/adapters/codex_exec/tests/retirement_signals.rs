@@ -82,7 +82,16 @@ fn adapter() -> anyhow::Result<String> {
     }
     CLISubprocessAdapter::new()
         .with_binary("codex")
-        .execute_agent_step("safe fixture", None, None, None, &root, None, Some(5))
+        .execute_agent_step(
+            "safe fixture",
+            None,
+            None,
+            None,
+            &root,
+            None,
+            Some(5),
+            &Default::default(),
+        )
 }
 
 pub(super) fn worker(case: &str) {

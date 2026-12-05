@@ -41,6 +41,7 @@ mod reference_validation {
             _: &str,
             _: Option<&str>,
             _: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> Result<String, anyhow::Error> {
             panic!("these fixtures contain no agent steps")
         }
@@ -353,6 +354,7 @@ impl Adapter for NoopAdapter {
         _working_dir: &str,
         _model: Option<&str>,
         _timeout: Option<u64>,
+        _extra_env: &std::collections::HashMap<String, String>,
     ) -> Result<String, anyhow::Error> {
         Ok(String::new())
     }

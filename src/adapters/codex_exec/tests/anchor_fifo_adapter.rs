@@ -85,6 +85,7 @@ fn adapter_worker() {
             root.to_str().unwrap(),
             None,
             Some(5),
+            &Default::default(),
         );
     let error = result.expect_err("portable full adapter swallowed terminal causes");
     assert_eq!(

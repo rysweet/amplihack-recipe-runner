@@ -57,6 +57,7 @@ fn adapter_worker() {
                     },
                 )
             },
+            &Default::default(),
         );
     assert_eq!(
         dispositions(),

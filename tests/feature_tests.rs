@@ -21,6 +21,7 @@ impl Adapter for MockAdapter {
         _: &str,
         _: Option<&str>,
         _: Option<u64>,
+        _extra_env: &std::collections::HashMap<String, String>,
     ) -> Result<String, anyhow::Error> {
         if prompt.contains("FAIL") {
             anyhow::bail!("Simulated failure");
@@ -187,6 +188,7 @@ fn test_parse_json_success_returns_parsed_output() {
             _: &str,
             _: Option<&str>,
             _: Option<u64>,
+            _extra_env: &std::collections::HashMap<String, String>,
         ) -> Result<String, anyhow::Error> {
             Ok(r#"{"result": "success", "count": 42}"#.to_string())
         }

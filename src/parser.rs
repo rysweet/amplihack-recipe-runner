@@ -54,6 +54,7 @@ const KNOWN_STEP_FIELDS: &[&str] = &[
     "model",
     "context_mode",
     "effort",
+    "env",
 ];
 
 /// Step fields that were honoured by earlier executors and are now ignored,
@@ -472,6 +473,11 @@ impl Default for RecipeParser {
 /// launch fields are never resolved at all. The rules themselves are
 /// [`crate::models::check_launch_value`], shared with the runner, so a literal
 /// this pass accepts is one the run accepts.
+///
+/// Every pair in a step's `env` map is checked by
+/// [`crate::models::check_step_env`]; a recipe that sets a name outside the
+/// `AMPLIHACK_` prefix is not loaded, and the error gives the step and the
+/// variable.
 fn validate_step_launch_fields(recipe: &Recipe) -> Result<(), ParseError> {
     for step in &recipe.steps {
         if let Some(declared) = step.context_mode.as_deref() {
@@ -490,6 +496,21 @@ fn validate_step_launch_fields(recipe: &Recipe) -> Result<(), ParseError> {
                     crate::models::diagnostic_identifier(&step.id)
                 )));
             }
+        }
+
+        // Checked on every step, not only agent steps: the rule is about what
+        // a recipe may write, and a bash step that sets `PATH` here would
+        // start to set it the day the field is honoured there too. Sorted so
+        // that a recipe with two bad names always reports the same one.
+        let mut names: Vec<&String> = step.env.keys().collect();
+        names.sort();
+        for name in names {
+            crate::models::check_step_env(name, &step.env[name]).map_err(|reason| {
+                ParseError::Invalid(format!(
+                    "Step '{}': {reason}",
+                    crate::models::diagnostic_identifier(&step.id)
+                ))
+            })?;
         }
 
         // A bash step never reaches `ResolvedLaunch::resolve`, so its `model:`
@@ -1347,6 +1368,7 @@ steps:
             model: Some("m".into()),
             context_mode: Some("minimal".into()),
             effort: Some("low".into()),
+            env: [("AMPLIHACK_X".to_string(), "1".to_string())].into(),
         };
         let json = serde_json::to_value(&step).unwrap();
         for key in json.as_object().unwrap().keys() {
