@@ -244,7 +244,7 @@ pub(super) fn group_live(group: i32) -> anyhow::Result<bool> {
         if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
             continue;
         }
-        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+        let stat = match std::fs::read(entry.path().join("stat")) {
             Ok(stat) => stat,
             // A process can disappear after read_dir or after opening stat.
             // Linux reports either ENOENT or ESRCH for those races.
@@ -256,11 +256,15 @@ pub(super) fn group_live(group: i32) -> anyhow::Result<bool> {
             }
             Err(error) => return Err(error).context("Failed to inspect process state"),
         };
-        // comm is parenthesized and may itself contain spaces or parentheses.
-        let fields: Vec<_> = stat
-            .rsplit_once(')')
+        // comm is parenthesized and is raw bytes: it may hold spaces,
+        // parentheses or bytes that are not UTF-8. Only the fields after the
+        // last ')' are parsed, and those are ASCII.
+        let close = stat
+            .iter()
+            .rposition(|&byte| byte == b')')
+            .context("Invalid process metadata")?;
+        let fields: Vec<_> = std::str::from_utf8(&stat[close + 1..])
             .context("Invalid process metadata")?
-            .1
             .split_whitespace()
             .collect();
         anyhow::ensure!(fields.len() >= 3, "Incomplete process metadata");

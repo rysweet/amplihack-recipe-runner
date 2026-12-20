@@ -18,17 +18,19 @@ fn members_in(root: &Path, group: i32) -> anyhow::Result<Vec<i32>> {
             continue;
         }
         let pid: i32 = name.parse().context("Invalid numeric process identity")?;
-        let stat = match fs::read_to_string(entry.path().join("stat")) {
+        let stat = match fs::read(entry.path().join("stat")) {
             Ok(stat) => stat,
             Err(error) if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => {
                 continue;
             }
             Err(error) => return Err(error).context("Failed to read process metadata"),
         };
-        let tail = stat
-            .rsplit_once(')')
-            .context("Malformed process metadata")?
-            .1;
+        // comm is raw bytes and need not be UTF-8; the fields after it are ASCII.
+        let close = stat
+            .iter()
+            .rposition(|&byte| byte == b')')
+            .context("Malformed process metadata")?;
+        let tail = std::str::from_utf8(&stat[close + 1..]).context("Malformed process metadata")?;
         let pgid: i32 = tail
             .split_whitespace()
             .nth(2)
@@ -84,6 +86,12 @@ fn process_absence_races_do_not_hide_malformed_or_unreadable_metadata() {
     fs::remove_dir(process.join("stat")).unwrap();
     fs::write(process.join("stat"), "123 (name with spaces) S 1 42").unwrap();
     assert_eq!(members_in(root.path(), 42).unwrap(), [123]);
+    fs::write(process.join("stat"), b"123 (a\xff) b) S 1 42").unwrap();
+    assert_eq!(
+        members_in(root.path(), 42).unwrap(),
+        [123],
+        "non-UTF-8 name"
+    );
 }
 
 #[test]
@@ -98,4 +106,43 @@ fn missing_retained_helper_or_descriptor_is_an_inspection_failure() {
         descriptors_in(root.path()).unwrap(),
         [PathBuf::from("pipe:[123]")]
     );
+}
+
+/// Kills and reaps the fixture child even when an assertion fails.
+struct ReapOnDrop(std::process::Child);
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn group_live_tolerates_non_utf8_process_name() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, process::Stdio};
+    let dir = tempfile::tempdir().unwrap();
+    // The kernel takes comm from this file name; 0xFF makes it non-UTF-8.
+    let program = dir.path().join(OsStr::from_bytes(b"rr232sh\xff"));
+    std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+    // sh reads its script from stdin, so it stays alive until stdin closes.
+    let mut child = ReapOnDrop(
+        std::process::Command::new(&program)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let stat = fs::read(format!("/proc/{}/stat", child.0.id())).unwrap();
+    assert!(stat.contains(&0xff), "fixture name is not non-UTF-8");
+    // No group has the live child's pid as its id: the child is not a
+    // leader and the pid is not reused while it runs. group_live therefore
+    // scans every process, including the child, and answers false.
+    let absent = child.0.id() as i32;
+    match super::super::process::group_live(absent) {
+        Ok(live) => assert!(!live, "group {absent} reported live"),
+        Err(error) => panic!("group_live failed: {error:#}"),
+    }
+    drop(child.0.stdin.take());
+    assert!(child.0.wait().unwrap().success());
 }

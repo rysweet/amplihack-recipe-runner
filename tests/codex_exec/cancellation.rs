@@ -119,12 +119,13 @@ fn assert_runner_cancellation(signal: i32, variant: &str) {
     );
     for file in ["launcher.pid", "descendant.pid"] {
         let pid = fs::read_to_string(root.path().join(file)).unwrap();
-        let live = fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+        // comm is raw bytes and need not be UTF-8; parse only the fields after it.
+        let live = fs::read(format!("/proc/{}/stat", pid.trim()))
             .map(|stat| {
+                let close = stat.iter().rposition(|&byte| byte == b')').unwrap();
                 !matches!(
-                    stat.rsplit_once(')')
+                    std::str::from_utf8(&stat[close + 1..])
                         .unwrap()
-                        .1
                         .split_whitespace()
                         .next()
                         .unwrap(),
