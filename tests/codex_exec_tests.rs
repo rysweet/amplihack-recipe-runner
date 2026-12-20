@@ -65,11 +65,12 @@ fn adapter_worker() {
         "signal dispositions must be restored"
     );
     if let Ok(pid) = fs::read_to_string(format!("{root}/descendant.pid")) {
-        let state = fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+        // comm is raw bytes and need not be UTF-8; parse only the fields after it.
+        let state = fs::read(format!("/proc/{}/stat", pid.trim()))
             .map(|stat| {
-                stat.rsplit_once(')')
+                let close = stat.iter().rposition(|&byte| byte == b')').unwrap();
+                std::str::from_utf8(&stat[close + 1..])
                     .unwrap()
-                    .1
                     .split_whitespace()
                     .next()
                     .unwrap()
