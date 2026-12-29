@@ -103,6 +103,10 @@ pub struct Store {
     attempt_repositories: BTreeMap<String, String>,
     invalid: BTreeSet<(String, String)>,
     started: BTreeSet<(String, String)>,
+    // The tree has content that is not on disk yet. Every method that changes
+    // the content sets this; only a successful publication clears it, so a
+    // failed one leaves the change to the next call that publishes.
+    unpublished: bool,
     pub descriptor: Descriptor,
 }
 impl Store {
@@ -152,6 +156,7 @@ impl Store {
             candidates,
             invalid: BTreeSet::new(),
             started: BTreeSet::new(),
+            unpublished: true,
             descriptor: d,
         };
         result.publish()?;
@@ -171,7 +176,17 @@ impl Store {
             .ok_or_else(|| anyhow::anyhow!("recovery revision exhausted"))?;
         validate_tree(&self.tree)?;
         self.directory
-            .publish("tree.json", &super::private_fs::serialize(&self.tree)?)
+            .publish("tree.json", &super::private_fs::serialize(&self.tree)?)?;
+        self.unpublished = false;
+        Ok(())
+    }
+    /// A step that changed nothing writes nothing. `revision` and `generation`
+    /// are not content: they reach the disk with the next change.
+    fn publish_changes(&mut self) -> Result<()> {
+        if self.unpublished {
+            self.publish()?;
+        }
+        Ok(())
     }
     pub fn begin(&mut self, probe: &Probe) -> Result<Option<Record>> {
         validate_location(&probe.location)?;
@@ -192,7 +207,7 @@ impl Store {
             // Current authorization/session admission runs before semantic replay.
             // Later steps still compare every input they actually consume. A new
             // live receipt alone does not discard independent semantic progress.
-            self.publish()?;
+            self.publish_changes()?;
             return Ok(None);
         }
         let candidate = self
@@ -243,9 +258,9 @@ impl Store {
             Some("incomplete")
         };
         if let Some(reason) = reason {
-            self.invalidate(probe, reason);
+            self.invalidate(std::slice::from_ref(probe), reason);
             self.note_restart(&probe.location);
-            self.publish()?;
+            self.publish_changes()?;
             return Ok(None);
         }
         let mut record = candidate.expect("checked candidate");
@@ -268,10 +283,12 @@ impl Store {
         }
         if !self.tree.report.restored_steps.contains(&probe.location) {
             self.tree.report.restored_steps.push(probe.location.clone());
+            self.unpublished = true;
         }
         for child in &record.descendants {
             if !self.tree.report.restored_steps.contains(child) {
                 self.tree.report.restored_steps.push(child.clone());
+                self.unpublished = true;
             }
         }
         // Inherited records already live in this attempt, independently of ancestors.
@@ -280,10 +297,12 @@ impl Store {
             .records
             .iter_mut()
             .find(|r| r.probe.location == probe.location)
+            && fingerprint(&*r)? != fingerprint(&record)?
         {
             *r = record.clone();
+            self.unpublished = true;
         }
-        self.publish()?;
+        self.publish_changes()?;
         Ok(Some(record))
     }
     fn compatibility(&self, old: &[Observation], new: &[Observation]) -> Option<&'static str> {
@@ -373,20 +392,22 @@ impl Store {
                 })
                 .map(|r| r.probe.clone())
                 .collect();
-            for probe in affected {
-                self.invalidate(
-                    &probe,
-                    if observation.digest.is_empty() {
-                        "resource_unavailable"
-                    } else {
-                        "repository_changed"
-                    },
-                );
-            }
+            self.invalidate(
+                &affected,
+                if observation.digest.is_empty() {
+                    "resource_unavailable"
+                } else {
+                    "repository_changed"
+                },
+            );
         }
     }
-    fn invalidate(&mut self, probe: &Probe, reason: &str) {
-        let mut pending = vec![probe.clone()];
+    /// Drop the completions of `rejected` and all that depend on them. Each
+    /// completion dropped adds one report entry: `reason` for a rejected step,
+    /// `dependent_input_changed` for the rest. A step without a completion adds
+    /// none, but its dependents still go.
+    fn invalidate(&mut self, rejected: &[Probe], reason: &str) {
+        let mut pending = rejected.to_vec();
         while let Some(probe) = pending.pop() {
             let affected: Vec<_> = self
                 .candidates
@@ -415,15 +436,24 @@ impl Store {
                 );
                 // Compatible children of an incomplete parent still check their
                 // own dependencies; only the affected suffix and containers go.
-                self.tree
-                    .records
-                    .retain(|r| r.probe.location != location && !r.descendants.contains(&location));
+                let dropped = self.tree.records.extract_if(.., |r| {
+                    r.probe.location == location || r.descendants.contains(&location)
+                });
+                for record in dropped {
+                    let direct = rejected.iter().any(|p| p.location == record.probe.location);
+                    self.tree.report.invalidated_steps.push(Invalidation {
+                        location: record.probe.location,
+                        reason: if direct {
+                            reason
+                        } else {
+                            "dependent_input_changed"
+                        }
+                        .into(),
+                    });
+                    self.unpublished = true;
+                }
             }
         }
-        self.tree.report.invalidated_steps.push(Invalidation {
-            location: probe.location.clone(),
-            reason: reason.into(),
-        });
     }
     fn note_restart(&mut self, location: &Location) {
         let replace = self.tree.report.restart.as_ref().is_none_or(|prior| {
@@ -433,6 +463,7 @@ impl Store {
         });
         if replace {
             self.tree.report.restart = Some(location.clone());
+            self.unpublished = true;
             if let Some(source) = &self.tree.report.source_run_id {
                 eprintln!(
                     "recipe recovery: resumed run={} step={} invocation={}",
@@ -478,6 +509,7 @@ impl Store {
             // An entered container can discover that all its leaves replayed.
             // It is not the actual restart location; wait for newly executed work.
             self.tree.report.restart = None;
+            self.unpublished = true;
         }
         let subtree = format!(
             "{}/{}/",
@@ -513,7 +545,7 @@ impl Store {
             .map(|(p, h)| (p.clone(), h.clone()))
             .collect();
         if !record.probe.permitted {
-            return self.publish();
+            return self.publish_changes();
         }
         if record
             .probe
@@ -521,16 +553,18 @@ impl Store {
             .iter()
             .any(|r| r.digest.is_empty() || r.kind == "live")
         {
-            return Ok(());
+            return self.publish_changes();
         }
         resources::capture(&mut record.probe.resources, &self.directory)?;
         for resource in &record.probe.resources {
             if resource.kind == "repository" {
                 self.attempt_repositories
                     .insert(resource.path.clone(), resource.digest.clone());
-                self.tree
+                let previous = self
+                    .tree
                     .repositories
                     .insert(resource.path.clone(), resource.digest.clone());
+                self.unpublished |= previous.as_ref() != Some(&resource.digest);
             }
         }
         let prefix = format!(
@@ -554,10 +588,12 @@ impl Store {
                 fingerprint(previous)? == fingerprint(&record)?,
                 "conflicting repeated recovery completion"
             );
-            return Ok(());
+            // The earlier attempt may have failed to publish this completion.
+            return self.publish_changes();
         }
         self.tree.records.push(record);
-        self.publish()
+        self.unpublished = true;
+        self.publish_changes()
     }
     pub fn retry_subtree(&mut self, prefix: &str) -> Result<()> {
         self.started
@@ -590,27 +626,36 @@ impl Store {
                     .any(|l| l.invocation_path.starts_with(&format!("{prefix}/")))
         };
         self.candidates.retain(keep);
+        let before = self.tree.records.len();
         self.tree.records.retain(keep);
+        self.unpublished |= self.tree.records.len() != before;
         if prefix.is_empty() {
             self.tree.report = Report::fresh("fresh_requested");
+            self.unpublished = true;
         }
-        self.publish()
+        self.publish_changes()
     }
     pub fn attachment_admitted(&self, prefix: &str) -> bool {
         self.started
             .iter()
             .any(|(path, id)| prefix == format!("{path}/{id}"))
     }
+    fn set_outcome(&mut self, outcome: Outcome) {
+        self.unpublished |= self.tree.outcome != outcome;
+        self.tree.outcome = outcome;
+    }
     fn clear_blockage(&mut self, prefix: &str) {
+        let before = self.tree.blockages.len();
         self.tree.blockages.retain(|l| {
             let path = format!("{}/{}", l.invocation_path, l.step_id);
             path != prefix && !path.starts_with(&format!("{prefix}/"))
         });
-        self.tree.outcome = if self.tree.blockages.is_empty() {
+        self.unpublished |= self.tree.blockages.len() != before;
+        self.set_outcome(if self.tree.blockages.is_empty() {
             Outcome::Running
         } else {
             Outcome::UsageLimit
-        };
+        });
     }
     pub fn scoped_outcome(&mut self, prefix: &str, outcome: Outcome) -> Result<()> {
         match outcome {
@@ -626,8 +671,9 @@ impl Store {
                 validate_location(&location)?;
                 if !self.tree.blockages.contains(&location) {
                     self.tree.blockages.push(location);
+                    self.unpublished = true;
                 }
-                self.tree.outcome = Outcome::UsageLimit;
+                self.set_outcome(Outcome::UsageLimit);
             }
             _ => anyhow::bail!("child cannot finalize attempt"),
         }
@@ -636,7 +682,7 @@ impl Store {
             .generation
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("recovery generation exhausted"))?;
-        self.publish()
+        self.publish_changes()
     }
     pub fn finalize_result(
         &mut self,
@@ -672,11 +718,12 @@ impl Store {
             .generation
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("recovery generation exhausted"))?;
-        self.tree.outcome = outcome;
-        if outcome != Outcome::UsageLimit {
+        self.set_outcome(outcome);
+        if outcome != Outcome::UsageLimit && !self.tree.blockages.is_empty() {
             self.tree.blockages.clear();
+            self.unpublished = true;
         }
-        self.publish()
+        self.publish_changes()
     }
 }
 use serde_json::Value;
