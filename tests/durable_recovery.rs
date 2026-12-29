@@ -553,5 +553,220 @@ fn canonical_fingerprints_ignore_map_order_and_preserve_scalar_and_list_types() 
     );
 }
 
+fn stored(a: &Admission) -> (Vec<u8>, Tree) {
+    let bytes = fs::read(a.descriptor.directory.join("tree.json")).unwrap();
+    let tree = parse(&bytes).unwrap();
+    (bytes, tree)
+}
+fn stored_steps(tree: &Tree) -> Vec<&str> {
+    tree.records
+        .iter()
+        .map(|r| r.probe.location.step_id.as_str())
+        .collect()
+}
+fn dropped_steps(tree: &Tree) -> Vec<(&str, &str)> {
+    let mut dropped: Vec<_> = tree
+        .report
+        .invalidated_steps
+        .iter()
+        .map(|i| (i.location.step_id.as_str(), i.reason.as_str()))
+        .collect();
+    dropped.sort_unstable();
+    dropped
+}
+/// Run steps that may not be kept and return the resulting tree file.
+fn tree_after_steps_that_leave_nothing(count: usize) -> Vec<u8> {
+    let f = Fixture::new();
+    let a = f.admit("a", false);
+    let mut store = Store::open(a.descriptor.clone()).unwrap();
+    let mut first = None;
+    for i in 0..count {
+        let mut p = probe(&format!("workflow/many/call-{i}/inner"), "one", 0);
+        p.permitted = false;
+        assert!(store.begin(&p).unwrap().is_none());
+        let begun = stored(&a);
+        // The first step sets the restart location. Nothing changes after it.
+        let (bytes, tree) = first.get_or_insert_with(|| begun.clone());
+        assert_eq!(begun.1.revision, tree.revision, "begin of step {i}");
+        assert_eq!(begun.0, *bytes, "begin of step {i}");
+        store.commit(completion(p)).unwrap();
+        let ended = stored(&a);
+        assert_eq!(ended.1.revision, tree.revision, "end of step {i}");
+        assert_eq!(ended.0, *bytes, "end of step {i}");
+    }
+    let (bytes, tree) = stored(&a);
+    assert!(tree.records.is_empty());
+    assert!(tree.report.invalidated_steps.is_empty());
+    bytes
+}
+#[test]
+fn steps_that_leave_nothing_to_resume_neither_grow_nor_rewrite_the_tree() {
+    assert_eq!(
+        tree_after_steps_that_leave_nothing(10),
+        tree_after_steps_that_leave_nothing(200)
+    );
+}
+#[test]
+fn a_step_without_a_completion_drops_its_dependents_and_reports_only_those() {
+    let f = Fixture::new();
+    let a = f.admit("a", false);
+    let mut store = Store::open(a.descriptor.clone()).unwrap();
+    let outer = probe("workflow", "outer", 0);
+    let child = |step: &str, index| probe("workflow/outer/child", step, index);
+    store.begin(&outer).unwrap();
+    for p in [child("first", 0), child("third", 2), child("fourth", 3)] {
+        store.begin(&p).unwrap();
+        store.commit(completion(p)).unwrap();
+    }
+    store.commit(completion(outer)).unwrap();
+    store.outcome(Outcome::UsageLimit).unwrap();
+    drop(store);
+    drop(a);
+
+    let b = f.admit("b", false);
+    let mut store = Store::open(b.descriptor.clone()).unwrap();
+    assert_eq!(
+        stored_steps(&stored(&b).1),
+        ["first", "third", "fourth", "outer"]
+    );
+    assert!(store.begin(&child("second", 1)).unwrap().is_none());
+    let (bytes, tree) = stored(&b);
+    assert_eq!(stored_steps(&tree), ["first"]);
+    let dependent = "dependent_input_changed";
+    assert_eq!(
+        dropped_steps(&tree),
+        [
+            ("fourth", dependent),
+            ("outer", dependent),
+            ("third", dependent)
+        ]
+    );
+    assert_eq!(tree.report.restart.unwrap().step_id, "second");
+    // Its completion is gone already, so this changes nothing.
+    assert!(store.begin(&child("third", 2)).unwrap().is_none());
+    assert_eq!(stored(&b).0, bytes);
+}
+#[test]
+fn dropped_completions_carry_their_reason_and_group_members_stay() {
+    let f = Fixture::new();
+    let member = |step: &str, index| {
+        let mut p = probe("workflow", step, index);
+        p.group = Some("g".into());
+        p
+    };
+    let a = f.admit("a", false);
+    let mut store = Store::open(a.descriptor.clone()).unwrap();
+    for p in [
+        member("left", 0),
+        member("right", 1),
+        probe("workflow", "after", 2),
+    ] {
+        store.begin(&p).unwrap();
+        store.commit(completion(p)).unwrap();
+    }
+    store.outcome(Outcome::UsageLimit).unwrap();
+    drop(store);
+    drop(a);
+
+    let b = f.admit("b", false);
+    let mut store = Store::open(b.descriptor.clone()).unwrap();
+    let mut left = member("left", 0);
+    left.definition = "e".repeat(64);
+    assert!(store.begin(&left).unwrap().is_none());
+    let (_, tree) = stored(&b);
+    assert_eq!(stored_steps(&tree), ["right"]);
+    assert_eq!(
+        dropped_steps(&tree),
+        [
+            ("after", "dependent_input_changed"),
+            ("left", "definition_changed")
+        ]
+    );
+    assert!(store.begin(&member("right", 1)).unwrap().is_some());
+    assert_eq!(stored(&b).1.report.restored_steps.len(), 1);
+}
+/// The call must put its change on disk; the same call again must write nothing.
+fn assert_published_once(
+    a: &Admission,
+    store: &mut Store,
+    call: impl Fn(&mut Store) -> anyhow::Result<()>,
+    expected: impl Fn(&Tree) -> bool,
+) {
+    let before = stored(a).1;
+    assert!(!expected(&before));
+    call(store).unwrap();
+    let (bytes, tree) = stored(a);
+    assert!(expected(&tree));
+    assert_eq!(tree.revision, before.revision + 1);
+    call(store).unwrap();
+    assert_eq!(stored(a).0, bytes);
+}
+#[test]
+fn each_change_is_on_disk_on_return_and_a_repeated_call_writes_nothing() {
+    let f = Fixture::new();
+    let a = f.admit("a", false);
+    let mut store = Store::open(a.descriptor.clone()).unwrap();
+    let p = probe("workflow/outer/child", "kept", 0);
+    store.begin(&p).unwrap();
+    assert_published_once(
+        &a,
+        &mut store,
+        |s| s.commit(completion(p.clone())),
+        |t| stored_steps(t) == ["kept"],
+    );
+    let blocked = "workflow/delegate";
+    assert_published_once(
+        &a,
+        &mut store,
+        |s| s.scoped_outcome(blocked, Outcome::UsageLimit),
+        |t| t.blockages.len() == 1 && t.outcome == Outcome::UsageLimit,
+    );
+    assert_published_once(
+        &a,
+        &mut store,
+        |s| s.scoped_outcome(blocked, Outcome::Running),
+        |t| t.blockages.is_empty() && t.outcome == Outcome::Running,
+    );
+    assert_published_once(
+        &a,
+        &mut store,
+        |s| s.outcome(Outcome::UsageLimit),
+        |t| t.outcome == Outcome::UsageLimit,
+    );
+    assert_published_once(
+        &a,
+        &mut store,
+        |s| s.retry_subtree("workflow/outer"),
+        |t| t.outcome == Outcome::Running,
+    );
+    assert_published_once(
+        &a,
+        &mut store,
+        |s| s.fresh_subtree("workflow/outer"),
+        |t| t.records.is_empty(),
+    );
+}
+#[test]
+fn a_change_that_could_not_be_published_is_written_by_a_later_call() {
+    for repeat in [true, false] {
+        let f = Fixture::new();
+        let a = f.admit("a", false);
+        let mut store = Store::open(a.descriptor.clone()).unwrap();
+        let p = probe("workflow", "kept", 0);
+        store.begin(&p).unwrap();
+        let file = a.descriptor.directory.join("tree.json");
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(store.commit(completion(p.clone())).is_err());
+        fs::remove_dir(&file).unwrap();
+        if repeat {
+            store.commit(completion(p)).unwrap();
+        } else {
+            store.begin(&probe("workflow", "next", 1)).unwrap();
+        }
+        assert_eq!(stored_steps(&stored(&a).1), ["kept"]);
+    }
+}
+
 #[path = "durable_recovery/review.rs"]
 mod review;

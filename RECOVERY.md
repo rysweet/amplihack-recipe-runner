@@ -24,6 +24,8 @@ null assignments, removals, output, status and duration. A child is addressed by
 parent invocation, call-site step and child recipe. Completed child records
 remain available beneath incomplete parents. Invalidating a step invalidates
 its ordered suffix; other members of the same parallel group remain independent.
+Each entry in `invalidated_steps` names one completion that was dropped. A step
+that had no completion to drop adds none.
 A completed parent cannot hide unrecordable children, changed child definitions,
 or missing child resources.
 
@@ -94,8 +96,10 @@ Recovery files live in the admitted private directory, outside disposable
 runtime storage. Directories are 0700; ordinary files are 0600, owner-checked,
 single-linked, bounded and opened without following symlinks. Publication uses
 an exclusive same-directory temporary file, file sync, atomic rename and parent
-sync. Corrupt history falls back fresh; unsafe current storage or failed
-publication stops execution. JSON rejects duplicate keys at every depth.
+sync. The completion tree is published only when its content has changed, and a
+kept completion is on disk before its step is reported as done. Corrupt history
+falls back fresh; unsafe current storage or failed publication stops execution.
+JSON rejects duplicate keys at every depth.
 
 One writer publishes the completion tree. Trusted subprocesses receive a random
 local IPC capability restricted to their invocation subtree. Only the root can
