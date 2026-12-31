@@ -492,8 +492,11 @@ steps:
 
 #[test]
 fn a_rate_limit_that_outlasts_the_retries_gives_the_step_to_the_next_entry() {
-    for program in ["claude", "codex"] {
-        let host = Host::new().fails(program, "429 Too Many Requests");
+    for (program, text) in [
+        ("claude", "429 Too Many Requests"),
+        ("codex", "transcript\nERROR: 429 Too Many Requests"),
+    ] {
+        let host = Host::new().fails(program, text);
         let run = host.run(
             "name: r\nsteps:\n  - {id: review, type: agent, prompt: hi, stand_ins: [{agent_binary: copilot}]}\n",
             &["--agent-binary", program],
