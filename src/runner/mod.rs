@@ -17,7 +17,7 @@ use terminal::{ParallelOutcome, TerminalFailure, TerminalState};
 #[cfg(test)]
 pub(crate) mod cleanup_test_observer;
 
-use crate::adapters::cli_subprocess::{BashFailure, BashStdoutDiagnostic};
+use crate::adapters::cli_subprocess::{BashFailure, BashOutputDiagnostic};
 use crate::adapters::{Adapter, AgentLaunch, Ending, ending};
 use crate::agent_resolver::{AgentResolveError, AgentResolver};
 use crate::context::{PASS_VARIABLE, RecipeContext};
@@ -247,13 +247,14 @@ fn bash_env(ctx: &RecipeContext, program: Option<&str>) -> HashMap<String, Strin
     env
 }
 
-/// A failed bash stdout artifact or retention problem from this invocation.
+/// A retained output of a failed bash command, or a retention problem, from this
+/// invocation.
 /// Kept separate from step errors/output and exported recipe context.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct DiagnosticArtifact {
     pub step_id: String,
     #[serde(flatten)]
-    pub diagnostic: BashStdoutDiagnostic,
+    pub diagnostic: BashOutputDiagnostic,
 }
 
 fn record_bash_diagnostic(
@@ -261,15 +262,34 @@ fn record_bash_diagnostic(
     step_id: &str,
     error: &anyhow::Error,
 ) {
-    if let Some(failure) = error.downcast_ref::<BashFailure>()
-        && let Some(diagnostic) = &failure.diagnostic
-    {
+    if let Some(failure) = error.downcast_ref::<BashFailure>() {
+        record_diagnostic(records, step_id, failure.diagnostic.clone());
+    }
+}
+
+/// Retain and record the stderr of a failed command whose message is not reported.
+fn record_bash_stderr(
+    records: &Mutex<Vec<DiagnosticArtifact>>,
+    step_id: &str,
+    error: &anyhow::Error,
+) {
+    if let Some(failure) = error.downcast_ref::<BashFailure>() {
+        record_diagnostic(records, step_id, failure.retain_stderr());
+    }
+}
+
+fn record_diagnostic(
+    records: &Mutex<Vec<DiagnosticArtifact>>,
+    step_id: &str,
+    diagnostic: Option<BashOutputDiagnostic>,
+) {
+    if let Some(diagnostic) = diagnostic {
         records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(DiagnosticArtifact {
                 step_id: step_id.to_owned(),
-                diagnostic: diagnostic.clone(),
+                diagnostic,
             });
     }
 }

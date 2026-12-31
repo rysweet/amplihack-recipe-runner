@@ -801,10 +801,13 @@ and gives the exit status or the limit. It holds nothing that the command printe
 When the command could not be started, for example because the output file could not
 be created, the warning gives the cause instead.
 
-A command that fails after it wrote to standard output leaves that text in a private
-file, in the folder of `--log-dir` or in the temporary folder. The run reports the
-path of the file under the id of the step, as for a bash step that fails: see
-[Failed Bash Stdout](cli-reference.md#failed-bash-stdout).
+What a failed command wrote to standard output and to standard error is kept in two
+private files (mode 0600), in the folder of `--log-dir` or in the temporary folder. A
+stream to which it wrote nothing has no file. The run reports the path of each file
+under the id of the step, in `diagnostic_artifacts` or in the text output, and the
+record of the standard error has `"stream": "stderr"`: see
+[Failed Bash Stdout](cli-reference.md#failed-bash-stdout). The runner does not remove
+these files. The output of a command that succeeds is not kept.
 
 In a run with recovery, a step whose `after` failed is not kept for reuse. A resumed
 run runs the step and its `after` again.

@@ -114,9 +114,10 @@ readable only by their owner (mode 0600) in either case. Each agent attempt writ
 option the output log is removed with the step's temporary directory and the stderr log is kept under
 `/tmp/amplihack-agent-stderr` only when the step fails or times out. The Codex adapter's private output is not copied.
 
-The directory also holds [retained stdout from failed bash steps](#failed-bash-stdout). Relative paths resolve
+The directory also holds [retained stdout from failed bash steps](#failed-bash-stdout), and the stdout and stderr
+of failed `after` commands. Relative paths resolve
 against the CLI's current working directory, independently of `-C` and the step's working directory. Without
-`--log-dir`, failed bash stdout is still retained in the ordinary temporary directory.
+`--log-dir`, these files are still retained in the ordinary temporary directory.
 
 ### `--launcher <PATH>`
 
@@ -859,6 +860,10 @@ byte in a separate file. Whitespace, trailing newlines, NUL bytes and invalid UT
 trimming or truncation. Empty failed stdout and successful commands create no failed-stdout artifact.
 Successful stdout keeps its existing decoding and trimming behaviour.
 
+The stderr of a failed bash step is in the step's error. The warning for a failed
+[`after`](yaml-format.md#a-command-after-a-step-after) command withholds what the command printed, so its nonempty
+stderr is retained too, in a file of its own. Storage, privacy and path representation are the same for both streams.
+
 ### Storage and lifetime
 
 | Configuration | Artifact location |
@@ -867,7 +872,8 @@ Successful stdout keeps its existing decoding and trimming behaviour.
 | `--log-dir ./failure-logs` | `failure-logs` beneath the CLI's current working directory |
 | No `--log-dir` | The operating system's ordinary temporary directory, honouring `TMPDIR` on Unix |
 
-Each failure creates a unique `amplihack-failed-bash-stdout-*.log` file exclusively. Existing files, symlinks
+Each failure creates a unique `amplihack-failed-bash-stdout-*.log` file exclusively. The stderr of a failed
+`after` command is in `amplihack-failed-bash-stderr-*.log`. Existing files, symlinks
 and their targets are not overwritten. On Unix, the file is private from creation and has mode 0600
 (owner read/write). Newly created configured directories have mode 0700; existing directory permissions
 are preserved. Choose a directory whose parent directories you trust.
@@ -882,9 +888,11 @@ survival of power loss is not guaranteed. Use `--log-dir` when temporary-directo
 After execution, `--output-format json` adds an optional top-level `diagnostic_artifacts` array. Each record
 identifies the `step_id` and either an absolute artifact path or a retention problem. Serial, parallel
 and nested failures accumulate in this array, including failures allowed to continue. A failing
-[`after`](yaml-format.md#a-command-after-a-step-after) adds a record under the id of its step, which can be
-of any type; when the bash command of that step failed too, its record comes first. A file left by a failing
-hook is not listed. Runs without failed-stdout diagnostics omit the field. Stdout bodies never enter the JSON result.
+[`after`](yaml-format.md#a-command-after-a-step-after) adds a record for each stream it wrote to, stdout first,
+under the id of its step, which can be of any type; when the bash command of that step failed too, its record
+comes first. A record about stderr has `"stream": "stderr"`; a record without `stream` is about stdout. A file
+left by a failing hook is not listed. Runs without such diagnostics omit the field. The retained bodies never
+enter the JSON result.
 
 A retained artifact has one of two lossless path representations:
 
@@ -897,7 +905,8 @@ an array of integers representing **every original path byte**, and omit `path`.
 `{"step_id": "diagnostic", "path_bytes": [47, 116, 109, 112, 47, 255]}` names `/tmp/` followed by byte FF.
 
 Default text mode prints `Failed bash stdout retained at ` and a quoted absolute path to **stdout** after
-the ordinary recipe result. UTF-8 paths are JSON strings with escaped controls. Non-UTF-8 paths use `b"`
+the ordinary recipe result. For the stderr of an `after` command, `stderr` replaces `stdout` in this text and in
+the text about a retention problem below. UTF-8 paths are JSON strings with escaped controls. Non-UTF-8 paths use `b"`
 followed by one `\xHH` escape for every original byte and a closing `"`. Decode these references before
 opening the file; quotes and escape sequences are not filename characters. Never evaluate a reference
 as a shell command.

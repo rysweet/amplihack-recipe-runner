@@ -4,7 +4,10 @@
 //! `post_step` or `on_error`, as a hook runs but under the step's `timeout`. It
 //! is told how the step ended, and it never changes the result of the step.
 
-use super::{DiagnosticArtifact, bash_env, record_bash_diagnostic, terminal::TerminalState};
+use super::{
+    DiagnosticArtifact, bash_env, record_bash_diagnostic, record_bash_stderr,
+    terminal::TerminalState,
+};
 use crate::adapters::{Adapter, Ending, STEP_ID_ENV, ending, step_id_fits_env};
 use crate::context::RecipeContext;
 use crate::models::{AgentTurn, Step, StepResult, StepStatus, StepType, diagnostic_identifier};
@@ -55,10 +58,12 @@ impl<A: Adapter> After<'_, A> {
             return;
         };
         record_bash_diagnostic(self.diagnostics, &step.id, &error);
+        record_bash_stderr(self.diagnostics, &step.id, &error);
         self.terminal.observe(&error);
         result.after_failed = true;
         // Once the command ran, the text of the error can hold what it printed, so
-        // only the ending is told. `BashFailure` always has a known ending. An
+        // only the ending is told here, and the files recorded above hold what it
+        // printed. `BashFailure` always has a known ending. An
         // unknown one comes from the runner, before any process of the command:
         // the text is then the cause, and nothing else tells it.
         let reason = match ending(&error) {

@@ -492,6 +492,90 @@ steps:
 }
 
 #[test]
+fn the_errors_of_a_failing_command_are_kept_in_a_file_that_the_run_names() {
+    let host = Host::new();
+    host.agent(ANSWERS);
+    let recipe = r#"
+name: r
+steps:
+  - id: serial
+    command: echo step-error >&2; exit 1
+    continue_on_error: true
+    after: echo serial-denied >&2; exit 3
+  - {id: both, command: 'true', after: echo both-out; echo both-denied >&2; exit 3}
+  - {id: fine, command: 'true', after: echo fine-noise >&2}
+  - {id: agent, prompt: hi, after: echo agent-denied >&2; exit 3}
+  - {id: limit, command: 'true', timeout: 1, after: echo limit-denied >&2; exec sleep 60}
+  - {id: grouped, parallel_group: g, command: 'true', after: echo grouped-denied >&2; exit 3}
+"#;
+    let logs = host.root.join("logs");
+    for (args, folder) in [
+        (vec![], host.root.join("tmp")),
+        (vec!["--log-dir", logs.to_str().unwrap()], logs.clone()),
+    ] {
+        let run = host.run_with(recipe, &args, &[]);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        let kept: Vec<_> = run.result["diagnostic_artifacts"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no files: {}", run.result))
+            .iter()
+            .map(|record| {
+                let path = PathBuf::from(record["path"].as_str().unwrap());
+                assert_eq!(path.parent().unwrap(), folder);
+                let mode = path.metadata().unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+                (
+                    record["step_id"].as_str().unwrap(),
+                    record["stream"].as_str(),
+                    std::fs::read_to_string(path).unwrap(),
+                )
+            })
+            .collect();
+        // The step's own errors are in its record, and a command that succeeds
+        // leaves nothing.
+        let errors = Some("stderr");
+        assert_eq!(
+            kept,
+            [
+                ("serial", errors, "serial-denied\n".to_string()),
+                ("both", None, "both-out\n".to_string()),
+                ("both", errors, "both-denied\n".to_string()),
+                ("agent", errors, "agent-denied\n".to_string()),
+                ("limit", errors, "limit-denied\n".to_string()),
+                ("grouped", errors, "grouped-denied\n".to_string()),
+            ]
+        );
+        for secret in ["-denied", "both-out", "fine-noise"] {
+            assert!(!run.stderr.contains(secret), "{}", run.stderr);
+        }
+    }
+}
+
+#[test]
+fn errors_that_cannot_be_kept_are_reported_as_such() {
+    let host = Host::new();
+    std::fs::write(host.root.join("blocked"), "").unwrap();
+    let run = host.run_with(
+        r#"
+name: r
+steps:
+  - {id: work, command: 'true', after: echo denied >&2; exit 3}
+"#,
+        &["--log-dir", host.root.join("blocked").to_str().unwrap()],
+        &[],
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let records = run.result["diagnostic_artifacts"].as_array().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["step_id"], "work");
+    assert_eq!(records[0]["stream"], "stderr");
+    assert!(records[0].get("path").is_none());
+    let problem = records[0]["retention_error"].as_str().unwrap();
+    assert!(problem.contains("stderr directory"), "{problem}");
+    assert!(!run.stderr.contains("denied"), "{}", run.stderr);
+}
+
+#[test]
 fn a_step_that_was_not_started_runs_no_command() {
     let host = Host::new();
     let recipe = r#"
