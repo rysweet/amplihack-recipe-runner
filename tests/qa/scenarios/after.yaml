@@ -1,0 +1,24 @@
+name: Command after a step
+description: Run the candidate CLI on a recipe whose middle step fails. What the command in after wrote down is compared, a failure of that command is only a warning, no output file is left, and a dry run runs nothing (requires bash, diff, grep and mktemp).
+version: "1.0.0"
+config:
+  timeout: 60000
+  retries: 0
+  parallel: false
+environment:
+  requires: [RECIPE_RUNNER_QA_BINARY]
+agents:
+  - name: cli-agent
+    type: cli
+    config:
+      defaultTimeout: 60000
+steps:
+  - name: Candidate command after a step
+    agent: cli-agent
+    action: execute_command
+    target: bash tests/qa/after.sh
+    timeout: 60000
+assertions: []
+metadata:
+  tags: [recipe-runner, after]
+  priority: high

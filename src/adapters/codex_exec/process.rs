@@ -8,6 +8,7 @@ use super::{
     check_cancellation,
     group_anchor::{GroupAnchor, validate_reaper},
 };
+use crate::adapters::{AgentFailure, Ending};
 use anyhow::Context;
 use std::{
     path::Path,
@@ -21,6 +22,9 @@ pub(super) struct OwnedProcess {
     started: Instant,
     deadline: Option<Instant>,
     closed: bool,
+}
+fn timed_out(message: &str) -> anyhow::Error {
+    AgentFailure(message.to_string(), Ending::TimedOut).into()
 }
 impl OwnedProcess {
     #[cfg(all(test, target_os = "linux"))]
@@ -40,10 +44,9 @@ impl OwnedProcess {
         timeout: Option<u64>,
     ) -> anyhow::Result<Self> {
         use std::os::unix::{fs::PermissionsExt, process::CommandExt};
-        anyhow::ensure!(
-            timeout != Some(0),
-            "Codex exec timed out before launcher setup"
-        );
+        if timeout == Some(0) {
+            return Err(timed_out("Codex exec timed out before launcher setup"));
+        }
         // Reject unrepresentable budgets before any launcher can create descendants.
         let lifetime = timeout
             .map(|seconds| {
@@ -147,9 +150,9 @@ impl OwnedProcess {
                 .deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
             {
-                anyhow::bail!(
-                    "Codex exec timed out while delivering stdin or waiting for completion"
-                );
+                return Err(timed_out(
+                    "Codex exec timed out while delivering stdin or waiting for completion",
+                ));
             }
             if let Some(status) = self
                 .child

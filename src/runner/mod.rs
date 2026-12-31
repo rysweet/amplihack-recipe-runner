@@ -3,6 +3,7 @@
 /// Runs a parsed Recipe step-by-step through an adapter, managing context
 /// accumulation, conditional execution, template rendering, and fail-fast behavior.
 ///
+mod after;
 pub mod audit;
 pub mod json_parser;
 pub mod listeners;
@@ -10,13 +11,14 @@ pub(crate) mod return_to;
 mod stand_ins;
 pub mod sub_recipe_paths;
 mod terminal;
+use after::{After, Ran};
 use terminal::{ParallelOutcome, TerminalFailure, TerminalState};
 
 #[cfg(test)]
 pub(crate) mod cleanup_test_observer;
 
-use crate::adapters::cli_subprocess::{BashFailure, BashStdoutDiagnostic};
-use crate::adapters::{Adapter, AgentLaunch};
+use crate::adapters::cli_subprocess::{BashFailure, BashOutputDiagnostic};
+use crate::adapters::{Adapter, AgentLaunch, Ending, ending};
 use crate::agent_resolver::{AgentResolveError, AgentResolver};
 use crate::context::{PASS_VARIABLE, RecipeContext};
 use crate::discovery;
@@ -245,13 +247,14 @@ fn bash_env(ctx: &RecipeContext, program: Option<&str>) -> HashMap<String, Strin
     env
 }
 
-/// A failed bash stdout artifact or retention problem from this invocation.
+/// A retained output of a failed bash command, or a retention problem, from this
+/// invocation.
 /// Kept separate from step errors/output and exported recipe context.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct DiagnosticArtifact {
     pub step_id: String,
     #[serde(flatten)]
-    pub diagnostic: BashStdoutDiagnostic,
+    pub diagnostic: BashOutputDiagnostic,
 }
 
 fn record_bash_diagnostic(
@@ -259,15 +262,34 @@ fn record_bash_diagnostic(
     step_id: &str,
     error: &anyhow::Error,
 ) {
-    if let Some(failure) = error.downcast_ref::<BashFailure>()
-        && let Some(diagnostic) = &failure.diagnostic
-    {
+    if let Some(failure) = error.downcast_ref::<BashFailure>() {
+        record_diagnostic(records, step_id, failure.diagnostic.clone());
+    }
+}
+
+/// Retain and record the stderr of a failed command whose message is not reported.
+fn record_bash_stderr(
+    records: &Mutex<Vec<DiagnosticArtifact>>,
+    step_id: &str,
+    error: &anyhow::Error,
+) {
+    if let Some(failure) = error.downcast_ref::<BashFailure>() {
+        record_diagnostic(records, step_id, failure.retain_stderr());
+    }
+}
+
+fn record_diagnostic(
+    records: &Mutex<Vec<DiagnosticArtifact>>,
+    step_id: &str,
+    diagnostic: Option<BashOutputDiagnostic>,
+) {
+    if let Some(diagnostic) = diagnostic {
         records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(DiagnosticArtifact {
                 step_id: step_id.to_owned(),
-                diagnostic: diagnostic.clone(),
+                diagnostic,
             });
     }
 }
@@ -1174,6 +1196,7 @@ impl<A: Adapter> RecipeRunner<A> {
             || hooks.pre_step.is_some()
             || hooks.post_step.is_some()
             || hooks.on_error.is_some()
+            || step.after.is_some()
             || render_launch_value(step.agent_binary.as_deref(), ctx).is_none();
         (used && self.adapter.agent_binary() != Some(&inherited)).then_some(inherited)
     }
@@ -1439,7 +1462,31 @@ impl<A: Adapter> RecipeRunner<A> {
         audit::write_audit_entry(file, result)
     }
 
+    /// Run a step and, when it was started, its `after`.
     fn execute_step(&self, step: &Step, ctx: &mut RecipeContext) -> StepResult {
+        let mut ran = None;
+        let mut result = self.execute_step_alone(step, ctx, &mut ran);
+        if let Some(ran) = &ran {
+            After {
+                adapter: &self.adapter,
+                working_dir: &self.working_dir,
+                program: self.program.borrow().as_deref(),
+                terminal: &self.terminal,
+                diagnostics: &self.diagnostic_artifacts,
+            }
+            .run(step, ctx, ran, &mut result);
+        }
+        result
+    }
+
+    /// Run a step without its `after`. `ran` stays `None` unless the step
+    /// passed its condition and its launch checks.
+    fn execute_step_alone(
+        &self,
+        step: &Step,
+        ctx: &mut RecipeContext,
+        ran: &mut Option<Ran>,
+    ) -> StepResult {
         let step_start = Instant::now();
         if let Some(error) = self.terminal.diagnostic() {
             return StepResult {
@@ -1457,6 +1504,7 @@ impl<A: Adapter> RecipeRunner<A> {
                 "DRY RUN: would execute step '{}'",
                 diagnostic_identifier(&step.id)
             );
+            after::dry_run(step);
             let output = if step.parse_json {
                 serde_json::json!({"dry_run": true, "step": step.id}).to_string()
             } else {
@@ -1549,7 +1597,7 @@ impl<A: Adapter> RecipeRunner<A> {
                 }
             }
         };
-        let mut turns = Vec::new();
+        let ran = ran.insert(Ran::default());
         // The record of a step that got this far. It names the turn whose
         // answer was `kept` or, for a failed step, the last turn.
         let record = |turns: &[AgentTurn], kept: Option<usize>, status, output, error| {
@@ -1582,6 +1630,7 @@ impl<A: Adapter> RecipeRunner<A> {
                     .filter(|_| has_stand_ins)
                     .map(|turn| turn.entry),
                 return_to: None,
+                after_failed: false,
             }
         };
         let failed = |turns: &[AgentTurn], error| {
@@ -1589,14 +1638,14 @@ impl<A: Adapter> RecipeRunner<A> {
         };
 
         // Execute the step
-        let output = match self.dispatch_step(step, ctx, &launch, &mut turns) {
+        let output = match self.dispatch_step(step, ctx, &launch, ran) {
             Ok(o) => {
                 if o.len() > MAX_STEP_OUTPUT_BYTES
                     && self.adapter.name() == "codex"
                     && step.effective_type() == StepType::Agent
                 {
                     return failed(
-                        &turns,
+                        &ran.turns,
                         format!("Codex final output exceeds {MAX_STEP_OUTPUT_BYTES}-byte limit"),
                     );
                 }
@@ -1621,16 +1670,16 @@ impl<A: Adapter> RecipeRunner<A> {
                     e.to_string()
                 };
                 error!("{}", diagnostic);
-                return failed(&turns, diagnostic);
+                return failed(&ran.turns, diagnostic);
             }
         };
 
         // A worker may publish terminality during this admitted primary call.
         if let Some(error) = self.terminal.diagnostic() {
-            return failed(&turns, error);
+            return failed(&ran.turns, error);
         }
         // The last turn answered. A step that launched no agent has none.
-        let mut kept = turns.len().checked_sub(1);
+        let mut kept = ran.turns.len().checked_sub(1);
 
         // Parse JSON if requested — retry once on failure.
         // When parse_json fails, respect continue_on_error: if set, complete
@@ -1648,25 +1697,25 @@ impl<A: Adapter> RecipeRunner<A> {
                         "Step '{}': parse_json failed on first attempt. Retrying with JSON reminder.",
                         diagnostic_identifier(&step.id)
                     );
-                    let retry_result = self
-                        .retry_for_json(step, ctx, &launch, &mut turns)
-                        .and_then(|retry_output| {
-                            parse_json_output(&retry_output, &step.id).map(|parsed| {
-                                info!(
-                                    "Step '{}': parse_json succeeded on retry.",
-                                    diagnostic_identifier(&step.id)
-                                );
-                                serde_json::to_string(&parsed).unwrap_or(retry_output)
-                            })
-                        });
+                    let retry_result =
+                        self.retry_for_json(step, ctx, &launch, ran)
+                            .and_then(|retry_output| {
+                                parse_json_output(&retry_output, &step.id).map(|parsed| {
+                                    info!(
+                                        "Step '{}': parse_json succeeded on retry.",
+                                        diagnostic_identifier(&step.id)
+                                    );
+                                    serde_json::to_string(&parsed).unwrap_or(retry_output)
+                                })
+                            });
 
                     if let Some(diagnostic) = self.terminal.diagnostic().as_ref() {
-                        return failed(&turns, diagnostic.clone());
+                        return failed(&ran.turns, diagnostic.clone());
                     }
 
                     match retry_result {
                         Some(parsed_output) => {
-                            kept = turns.len().checked_sub(1);
+                            kept = ran.turns.len().checked_sub(1);
                             (parsed_output, StepStatus::Completed, String::new())
                         }
                         None => {
@@ -1698,7 +1747,7 @@ impl<A: Adapter> RecipeRunner<A> {
         if step_status == StepStatus::Failed {
             kept = None;
         }
-        let mut result = record(&turns, kept, step_status, final_output, step_error);
+        let mut result = record(&ran.turns, kept, step_status, final_output, step_error);
 
         // Store output in context (only if step didn't fail; degraded steps store raw output)
         if result.status != StepStatus::Failed {
@@ -1719,7 +1768,7 @@ impl<A: Adapter> RecipeRunner<A> {
         step: &Step,
         ctx: &mut RecipeContext,
         launch: &ResolvedLaunch,
-        turns: &mut Vec<AgentTurn>,
+        ran: &mut Ran,
     ) -> Result<String, StepExecutionError> {
         log::debug!(
             "dispatch_step: step='{}', type={:?}",
@@ -1743,8 +1792,11 @@ impl<A: Adapter> RecipeRunner<A> {
             StepType::Bash => {
                 let rendered = ctx.render_shell(step.command.as_deref().unwrap_or(""));
                 let env_vars = bash_env(ctx, self.program.borrow().as_deref());
-                self.adapter
-                    .execute_bash_step(&rendered, working_dir, step.timeout, &env_vars)
+                let executed =
+                    self.adapter
+                        .execute_bash_step(&rendered, working_dir, step.timeout, &env_vars);
+                ran.process = executed.as_ref().map_or_else(ending, |_| Ending::Exited(0));
+                executed
                     .map(|output| output.trim_end().to_string())
                     .map_err(|e| {
                         record_bash_diagnostic(&self.diagnostic_artifacts, &step.id, &e);
@@ -1796,7 +1848,7 @@ impl<A: Adapter> RecipeRunner<A> {
                         launch.context_mode,
                     )
                 };
-                self.run_agent(launch, agent_launch, turns)
+                self.run_agent(launch, agent_launch, ran)
                     .map_err(|e| StepExecutionError {
                         step_id: step.id.clone(),
                         message: format!("agent step failed: {:#}", e),
@@ -1962,7 +2014,8 @@ impl<A: Adapter> RecipeRunner<A> {
                 let recovery = self.run_agent(
                     launch,
                     launch.agent_launch(&step.id, recovery_prompt, working_dir, None),
-                    &mut Vec::new(),
+                    // The process of a recovery is not the step's own.
+                    &mut Ran::default(),
                 );
                 match recovery {
                     Ok(output)
@@ -2246,7 +2299,7 @@ impl<A: Adapter> RecipeRunner<A> {
         step: &Step,
         ctx: &mut RecipeContext,
         launch: &ResolvedLaunch,
-        turns: &mut Vec<AgentTurn>,
+        ran: &mut Ran,
     ) -> Option<String> {
         log::debug!("retry_for_json: step='{}'", diagnostic_identifier(&step.id));
         if self.terminal.is_terminal() || step.effective_type() != StepType::Agent {
@@ -2264,7 +2317,7 @@ impl<A: Adapter> RecipeRunner<A> {
         let result = if self.adapter.name() == "codex" {
             let mut repair_step = step.clone();
             repair_step.prompt = Some(retry_prompt);
-            self.dispatch_step(&repair_step, ctx, launch, turns)
+            self.dispatch_step(&repair_step, ctx, launch, ran)
                 .map_err(anyhow::Error::new)
         } else {
             // The repair call is the same step's work, so it inherits the
@@ -2279,7 +2332,7 @@ impl<A: Adapter> RecipeRunner<A> {
                     step.working_dir.as_deref().unwrap_or(&self.working_dir),
                     launch.context_mode,
                 ),
-                turns,
+                ran,
             )
         };
         match result {
@@ -2477,6 +2530,7 @@ impl<A: Adapter> RecipeRunner<A> {
         let step_start = Instant::now();
 
         if dry_run {
+            after::dry_run(step);
             return StepResult {
                 step_id: step.id.clone(),
                 status: StepStatus::Skipped,
@@ -2521,12 +2575,12 @@ impl<A: Adapter> RecipeRunner<A> {
         let working_dir = step.working_dir.as_deref().unwrap_or(default_working_dir);
 
         let mut failure = None;
-        let result = match adapter.execute_bash_step(
-            &rendered,
-            working_dir,
-            step.timeout,
-            &env_vars,
-        ) {
+        let executed = adapter.execute_bash_step(&rendered, working_dir, step.timeout, &env_vars);
+        let ran = Ran {
+            process: executed.as_ref().map_or_else(ending, |_| Ending::Exited(0)),
+            ..Default::default()
+        };
+        let mut result = match executed {
             Ok(raw_output) => {
                 // Strip trailing whitespace/newlines from bash output so that
                 // condition comparisons like `count != '1'` work correctly.
@@ -2585,6 +2639,21 @@ impl<A: Adapter> RecipeRunner<A> {
                 }
             }
         };
+        if step.after.is_some() {
+            // The group stores its outputs once all of it has ended.
+            let mut ctx = ctx.clone();
+            if result.status != StepStatus::Failed {
+                store_output(&mut ctx, step, &result);
+            }
+            After {
+                adapter,
+                working_dir: default_working_dir,
+                program,
+                terminal,
+                diagnostics,
+            }
+            .run(step, &ctx, &ran, &mut result);
+        }
         ParallelOutcome {
             result,
             terminal: failure,

@@ -318,9 +318,14 @@ fn create_private_log_dir(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
-/// Persist complete failed stdout without reusing or truncating a pathname.
+/// Persist the complete `bytes` that a failed command wrote to `stream`, without
+/// reusing or truncating a pathname.
 /// The returned absolute path survives both adapter return and CLI termination.
-fn retain_failed_stdout(stdout: &[u8], log_dir: Option<&Path>) -> std::io::Result<PathBuf> {
+fn retain_failed_output(
+    stream: BashStream,
+    bytes: &[u8],
+    log_dir: Option<&Path>,
+) -> std::io::Result<PathBuf> {
     let dir = std::path::absolute(log_dir.map_or_else(env::temp_dir, Path::to_path_buf))?;
     if log_dir.is_some() {
         create_private_log_dir(&dir)?;
@@ -328,7 +333,7 @@ fn retain_failed_stdout(stdout: &[u8], log_dir: Option<&Path>) -> std::io::Resul
     // NamedTempFile creates exclusively with private permissions. Set the final
     // mode through the same handle as well, even under a restrictive umask.
     let mut file = tempfile::Builder::new()
-        .prefix("amplihack-failed-bash-stdout-")
+        .prefix(&format!("amplihack-failed-bash-{}-", stream.name()))
         .suffix(".log")
         .tempfile_in(&dir)?;
     #[cfg(unix)]
@@ -337,26 +342,48 @@ fn retain_failed_stdout(stdout: &[u8], log_dir: Option<&Path>) -> std::io::Resul
         file.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(stdout)?;
+    file.write_all(bytes)?;
     file.flush()?;
     let (handle, path) = file.keep().map_err(|error| error.error)?;
     drop(handle);
     Ok(path)
 }
 
-/// Small failed-stdout metadata, kept outside command errors and recipe context.
+/// The stream of a failed bash command that a diagnostic is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BashStream {
+    Stdout,
+    Stderr,
+}
+
+impl BashStream {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+/// Small failed-output metadata, kept outside command errors and recipe context.
 /// A path is absolute and names a complete, private file. A retention problem
 /// describes why no file could be retained; it is never an error-chain cause.
 #[derive(Clone, Debug)]
-pub struct BashStdoutDiagnostic {
+pub struct BashOutputDiagnostic {
+    pub stream: BashStream,
     pub path: Option<PathBuf>,
     pub retention_error: Option<String>,
 }
 
-impl serde::Serialize for BashStdoutDiagnostic {
+impl serde::Serialize for BashOutputDiagnostic {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let mut map = serializer.serialize_map(None)?;
+        // A record without the entry is about stdout, as every record was
+        // before stderr could be retained.
+        if self.stream != BashStream::Stdout {
+            map.serialize_entry("stream", self.stream.name())?;
+        }
         if let Some(path) = &self.path {
             if let Some(text) = path.to_str() {
                 map.serialize_entry("path", text)?;
@@ -371,17 +398,43 @@ impl serde::Serialize for BashStdoutDiagnostic {
     }
 }
 
-impl BashStdoutDiagnostic {
-    /// Human-readable reference for CLI stdout. No stdout body is included.
+impl BashOutputDiagnostic {
+    /// Retain `bytes`, or say why that failed. An empty stream has no diagnostic.
+    fn retain(stream: BashStream, bytes: &[u8], log_dir: Option<&Path>) -> Option<Self> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let (path, retention_error) = match retain_failed_output(stream, bytes, log_dir) {
+            Ok(path) => (Some(path), None),
+            Err(error) => {
+                let dir = log_dir.map_or_else(env::temp_dir, Path::to_path_buf);
+                let problem = format!(
+                    "{error} ({} directory {})",
+                    stream.name(),
+                    quote_diagnostic_path(&dir)
+                );
+                (None, Some(problem))
+            }
+        };
+        Some(Self {
+            stream,
+            path,
+            retention_error,
+        })
+    }
+
+    /// Human-readable reference for CLI stdout. No output body is included.
     pub fn text_reference(&self) -> String {
         if let Some(path) = &self.path {
             format!(
-                "Failed bash stdout retained at {}",
+                "Failed bash {} retained at {}",
+                self.stream.name(),
                 quote_diagnostic_path(path)
             )
         } else {
             format!(
-                "Failed to retain bash stdout: {}",
+                "Failed to retain bash {}: {}",
+                self.stream.name(),
                 quote_diagnostic(
                     self.retention_error
                         .as_deref()
@@ -396,7 +449,18 @@ impl BashStdoutDiagnostic {
 /// Display, Debug and the error chain contain only the upstream command error.
 pub(crate) struct BashFailure {
     message: String,
-    pub(crate) diagnostic: Option<BashStdoutDiagnostic>,
+    pub(crate) ending: super::Ending,
+    pub(crate) diagnostic: Option<BashOutputDiagnostic>,
+    stderr: Vec<u8>,
+    log_dir: Option<PathBuf>,
+}
+
+impl BashFailure {
+    /// Retain the stderr of the command as its stdout was. Only for a caller that
+    /// does not report the message, which is where stderr is otherwise found.
+    pub(crate) fn retain_stderr(&self) -> Option<BashOutputDiagnostic> {
+        BashOutputDiagnostic::retain(BashStream::Stderr, &self.stderr, self.log_dir.as_deref())
+    }
 }
 
 impl std::fmt::Display for BashFailure {
@@ -1061,6 +1125,7 @@ impl CLISubprocessAdapter {
     /// unchanged Display and error chain. The runner collects it outside recipe
     /// context and step output/error. The CLI exposes optional top-level JSON
     /// `diagnostic_artifacts`, or quoted references/problems on text stdout.
+    /// The stderr of a failed `after` command is retained in the same way.
     /// No new diagnostic is written to stderr. UTF-8 paths use JSON strings;
     /// non-UTF-8 paths use lossless byte arrays in JSON and `b"\\xHH..."` text
     /// references, with one hexadecimal escape per original Unix path byte.
@@ -1847,11 +1912,11 @@ impl CLISubprocessAdapter {
                             }
                             stop.store(true, Ordering::SeqCst);
                             let _ = heartbeat.join();
-                            anyhow::bail!(
-                                "Agent step timed out after {}s (killed pid {})",
-                                secs,
-                                pid
-                            );
+                            return Err(super::AgentFailure(
+                                format!("Agent step timed out after {secs}s (killed pid {pid})"),
+                                super::Ending::TimedOut,
+                            )
+                            .into());
                         }
                         // #205: a SIGINT/SIGTERM delivered to the runner stops
                         // this attempt; returning drops the private prompt file.
@@ -1980,7 +2045,7 @@ impl CLISubprocessAdapter {
 
                 // Retries exhausted on a persistent rate limit: fail explicitly
                 // with a clear message — never loop forever.
-                return Err(super::PersistentRateLimit(format!(
+                let message = format!(
                     "amplihack {} failed: rate limit persisted after {} retries \
                      ({} total attempts, last exit {})\n--- stdout (tail) ---\n{}\n\
                      --- stderr (tail) ---\n{}\n--- stderr-log: {}",
@@ -1991,12 +2056,12 @@ impl CLISubprocessAdapter {
                     crate::safe_tail(&stdout, 2000),
                     stderr_tail,
                     stderr_file.display()
-                ))
-                .into());
+                );
+                return Err(super::PersistentRateLimit(message, super::Ending::of(&status)).into());
             }
 
             // Non-rate-limit failure: preserve the existing fail-fast message.
-            anyhow::bail!(
+            let message = format!(
                 "amplihack {} failed (exit {})\n--- stdout (tail) ---\n{}\n--- stderr (tail) ---\n{}\n--- stderr-log: {}",
                 self.cli,
                 status.code().unwrap_or(-1),
@@ -2004,6 +2069,7 @@ impl CLISubprocessAdapter {
                 stderr_tail,
                 stderr_file.display()
             );
+            return Err(super::AgentFailure(message, super::Ending::of(&status)).into());
         }
     }
 }
@@ -2175,39 +2241,30 @@ impl Adapter for CLISubprocessAdapter {
         // full copy of a stderr it then discarded — and progress-chatty tools
         // (cargo, npm, git) routinely put megabytes there.
         if !output.status.success() {
-            let diagnostic = if output.stdout.is_empty() {
-                None
-            } else {
-                Some(
-                    match retain_failed_stdout(&output.stdout, self.log_dir.as_deref()) {
-                        Ok(path) => BashStdoutDiagnostic {
-                            path: Some(path),
-                            retention_error: None,
-                        },
-                        Err(error) => BashStdoutDiagnostic {
-                            path: None,
-                            retention_error: Some(format!(
-                                "{} (stdout directory {})",
-                                error,
-                                quote_diagnostic_path(
-                                    &self
-                                        .log_dir
-                                        .as_deref()
-                                        .map_or_else(env::temp_dir, Path::to_path_buf)
-                                )
-                            )),
-                        },
-                    },
-                )
-            };
+            let diagnostic = BashOutputDiagnostic::retain(
+                BashStream::Stdout,
+                &output.stdout,
+                self.log_dir.as_deref(),
+            );
             let stderr = String::from_utf8_lossy(&output.stderr);
+            // 124 is what `timeout` exits with when it ended the command. A
+            // limit of 0 sets none.
+            let ended_by_limit =
+                kill_timeout.is_some_and(|secs| secs > 0) && output.status.code() == Some(124);
             return Err(BashFailure {
+                ending: if ended_by_limit {
+                    super::Ending::TimedOut
+                } else {
+                    super::Ending::of(&output.status)
+                },
                 message: format!(
                     "Command failed (exit {}): {}",
                     output.status.code().unwrap_or(-1),
                     stderr.trim()
                 ),
                 diagnostic,
+                stderr: output.stderr,
+                log_dir: self.log_dir.clone(),
             }
             .into());
         }

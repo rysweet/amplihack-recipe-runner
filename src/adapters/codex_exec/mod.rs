@@ -140,6 +140,12 @@ pub(super) fn retryable(error: &anyhow::Error) -> bool {
             .is_some_and(|e| e.rate_limited)
 }
 
+/// How a Codex process that failed ended, when `error` holds its exit status.
+pub(super) fn exit_ending(error: &anyhow::Error) -> Option<super::Ending> {
+    let failure = error.downcast_ref::<ExitFailure>()?;
+    Some(super::Ending::of(&failure.status))
+}
+
 fn combine_result<T>(result: anyhow::Result<T>, cleanup: anyhow::Result<()>) -> anyhow::Result<T> {
     match (result, cleanup) {
         (result, Ok(())) => result,

@@ -87,7 +87,8 @@ files fail instead of being truncated.
 ### `--timeout-action <kill|report>`
 
 Choose what happens when an agent step's `timeout`, a shell step's `timeout` or the 30 second deadline of a
-`pre_step`, `post_step` or `on_error` hook is reached.
+`pre_step`, `post_step` or `on_error` hook is reached. A step's `after` runs under the step's `timeout` and counts
+as a shell step here.
 
 - `kill` (default): the child is killed and the step fails, as before.
 - `report`: the overrun is reported once on stderr, naming the kind of step, the limit and the process id, and the
@@ -113,9 +114,10 @@ readable only by their owner (mode 0600) in either case. Each agent attempt writ
 option the output log is removed with the step's temporary directory and the stderr log is kept under
 `/tmp/amplihack-agent-stderr` only when the step fails or times out. The Codex adapter's private output is not copied.
 
-The directory also holds [retained stdout from failed bash steps](#failed-bash-stdout). Relative paths resolve
+The directory also holds [retained stdout from failed bash steps](#failed-bash-stdout), and the stdout and stderr
+of failed `after` commands. Relative paths resolve
 against the CLI's current working directory, independently of `-C` and the step's working directory. Without
-`--log-dir`, failed bash stdout is still retained in the ordinary temporary directory.
+`--log-dir`, these files are still retained in the ordinary temporary directory.
 
 ### `--launcher <PATH>`
 
@@ -222,6 +224,7 @@ These are still present, because the runner or the recipe sets them rather than 
   after this filter runs, so the option is not exhaustive over an agent child's environment. The same three names
   are removed from the inherited environment on every child, agent and bash alike and whatever the option says,
   so a value from an outer run never reaches an inner one;
+- on the command of a step's `after`, the [variables that tell it how the step ended](yaml-format.md#what-the-command-is-told);
 - a step's own `env:` block and the `RECIPE_VAR_*` variables for shell steps.
 
 `CLAUDECODE` is never passed, even if it is named. The runner's own settings read from its environment, such as
@@ -353,7 +356,7 @@ recipe-runner-rs deploy.yaml \
 
 ### `--dry-run`
 
-Parse and validate the recipe without executing any steps or `pre_step`, `post_step` and `on_error` hooks. Useful for checking recipe correctness before committing to a run.
+Parse and validate the recipe without executing any steps, `after` commands or `pre_step`, `post_step` and `on_error` hooks. Useful for checking recipe correctness before committing to a run.
 
 ```bash
 recipe-runner-rs deploy.yaml --dry-run
@@ -857,6 +860,10 @@ byte in a separate file. Whitespace, trailing newlines, NUL bytes and invalid UT
 trimming or truncation. Empty failed stdout and successful commands create no failed-stdout artifact.
 Successful stdout keeps its existing decoding and trimming behaviour.
 
+The stderr of a failed bash step is in the step's error. The warning for a failed
+[`after`](yaml-format.md#a-command-after-a-step-after) command withholds what the command printed, so its nonempty
+stderr is retained too, in a file of its own. Storage, privacy and path representation are the same for both streams.
+
 ### Storage and lifetime
 
 | Configuration | Artifact location |
@@ -865,7 +872,8 @@ Successful stdout keeps its existing decoding and trimming behaviour.
 | `--log-dir ./failure-logs` | `failure-logs` beneath the CLI's current working directory |
 | No `--log-dir` | The operating system's ordinary temporary directory, honouring `TMPDIR` on Unix |
 
-Each failure creates a unique `amplihack-failed-bash-stdout-*.log` file exclusively. Existing files, symlinks
+Each failure creates a unique `amplihack-failed-bash-stdout-*.log` file exclusively. The stderr of a failed
+`after` command is in `amplihack-failed-bash-stderr-*.log`. Existing files, symlinks
 and their targets are not overwritten. On Unix, the file is private from creation and has mode 0600
 (owner read/write). Newly created configured directories have mode 0700; existing directory permissions
 are preserved. Choose a directory whose parent directories you trust.
@@ -878,9 +886,13 @@ survival of power loss is not guaranteed. Use `--log-dir` when temporary-directo
 ### Diagnostics and failure semantics
 
 After execution, `--output-format json` adds an optional top-level `diagnostic_artifacts` array. Each record
-identifies the bash `step_id` and either an absolute artifact path or a retention problem. Serial, parallel
-and nested failures accumulate in this array, including failures allowed to continue. Runs without
-failed-stdout diagnostics omit the field. Stdout bodies never enter the JSON result.
+identifies the `step_id` and either an absolute artifact path or a retention problem. Serial, parallel
+and nested failures accumulate in this array, including failures allowed to continue. A failing
+[`after`](yaml-format.md#a-command-after-a-step-after) adds a record for each stream it wrote to, stdout first,
+under the id of its step, which can be of any type; when the bash command of that step failed too, its record
+comes first. A record about stderr has `"stream": "stderr"`; a record without `stream` is about stdout. A file
+left by a failing hook is not listed. Runs without such diagnostics omit the field. The retained bodies never
+enter the JSON result.
 
 A retained artifact has one of two lossless path representations:
 
@@ -893,7 +905,8 @@ an array of integers representing **every original path byte**, and omit `path`.
 `{"step_id": "diagnostic", "path_bytes": [47, 116, 109, 112, 47, 255]}` names `/tmp/` followed by byte FF.
 
 Default text mode prints `Failed bash stdout retained at ` and a quoted absolute path to **stdout** after
-the ordinary recipe result. UTF-8 paths are JSON strings with escaped controls. Non-UTF-8 paths use `b"`
+the ordinary recipe result. For the stderr of an `after` command, `stderr` replaces `stdout` in this text and in
+the text about a retention problem below. UTF-8 paths are JSON strings with escaped controls. Non-UTF-8 paths use `b"`
 followed by one `\xHH` escape for every original byte and a closing `"`. Decode these references before
 opening the file; quotes and escape sequences are not filename characters. Never evaluate a reference
 as a shell command.
@@ -1062,7 +1075,7 @@ file (`<bash> <script-file>`); no step passes its source with `-c`.
 | Runs under the resolved interpreter | Does not |
 |---|---|
 | Every step with a `command:` field (`type: bash`) | Agent steps — they spawn the agent binary directly (`AMPLIHACK_AGENT_BINARY` selects that one) |
-| Every [lifecycle hook](yaml-format.md#recipehooks) — `hooks.pre_step`, `hooks.post_step`, `hooks.on_error` — which the runner executes as bash steps with a fixed 30-second timeout | Sub-recipe (`type: recipe`) steps, which run in-process |
+| Every [lifecycle hook](yaml-format.md#recipehooks) — `hooks.pre_step`, `hooks.post_step`, `hooks.on_error` — which the runner executes as bash steps with a fixed 30-second timeout, and every step's [`after`](yaml-format.md#a-command-after-a-step-after) | Sub-recipe (`type: recipe`) steps, which run in-process |
 
 #### Resolution order
 
