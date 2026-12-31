@@ -731,8 +731,16 @@ fn output_reports_rate_limit(output: &str) -> bool {
             .any(|line| has_status_429(line) || has_limit_reset(line))
 }
 
-/// `429` as a word of its own, straight after a status word or HTTP version.
+/// `429` as a word of its own, straight after a status word or HTTP version, or
+/// at the start of a line that goes on with a `rate_limit_error` body.
 fn has_status_429(line: &str) -> bool {
+    if line
+        .trim_start()
+        .strip_prefix("429 {")
+        .is_some_and(|body| body.contains("rate_limit_error"))
+    {
+        return true;
+    }
     line.match_indices("429").any(|(at, number)| {
         let (before, after) = (&line[..at], &line[at + number.len()..]);
         // `error-429.txt` and `error 429.5` go on; `Error: 429.` ends.
@@ -747,15 +755,20 @@ fn has_status_429(line: &str) -> bool {
         }
         let words = before.trim_end_matches(|c: char| !c.is_alphanumeric());
         let is_path = before[words.len()..].contains('/');
-        let words = words.to_ascii_lowercase();
-        words
-            .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
-            .ends_with("http/")
-            || words.ends_with("http")
+        // The longest status word fits in 16 bytes. Reading no more keeps the
+        // scan of a long line linear.
+        let words = words.as_bytes();
+        let words = words[words.len().saturating_sub(16)..].to_ascii_lowercase();
+        let version = words
+            .iter()
+            .rposition(|b| !b.is_ascii_digit() && *b != b'.')
+            .map_or(0, |last| last + 1);
+        words[..version].ends_with(b"http/")
+            || words.ends_with(b"http")
             || !is_path
-                && ["error", "status", "code", "rejected"]
+                && ["error", "status", "code", "rejected", "request failed"]
                     .iter()
-                    .any(|word| words.ends_with(word))
+                    .any(|word| words.ends_with(word.as_bytes()))
     })
 }
 
@@ -766,11 +779,17 @@ fn has_limit_reset(line: &str) -> bool {
         return false;
     }
     let line = line.to_ascii_lowercase();
+    let Some(limit) = [line.find("limit"), line.find("quota")]
+        .into_iter()
+        .flatten()
+        .min()
+    else {
+        return false;
+    };
     line.match_indices("reset in").any(|(at, words)| {
-        let (before, after) = (&line[..at], &line[at + words.len()..]);
-        !before.ends_with(is_word_char)
-            && !after.starts_with(is_word_char)
-            && (before.contains("limit") || before.contains("quota"))
+        limit < at
+            && !line[..at].ends_with(is_word_char)
+            && !line[at + words.len()..].starts_with(is_word_char)
     })
 }
 
@@ -4197,6 +4216,8 @@ mod tests {
             "HTTP 429",
             "Request failed with status code 429",
             "statusCode: 429",
+            "Request failed: 429",
+            r#"429 {"type":"error","error":{"type":"rate_limit_error"}}"#,
             r#"{"error": {"code": 429, "status": "x"}}"#,
             r#"{\"code\":429}"#,
             "first line\nplease wait for your limit to RESET IN under a minute",
@@ -4220,6 +4241,10 @@ mod tests {
             "error 429.5",
             "logs/error-429.txt",
             "src/error/429",
+            "tests failed: 429",
+            "429:    \"rate_limit_error\" => retry,",
+            "src/foo.rs:429: rate_limit_error",
+            "\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac} 429",
             "status\n429",
             "preset in",
             "the limit is preset in foo.rs",

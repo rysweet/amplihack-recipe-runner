@@ -84,8 +84,10 @@ Two short texts also occur in paths, ids and ordinary output, so they count only
 with context on the same line:
 
 - `429` counts as a number of its own, straight after a word that ends in `error`,
-  `status`, `code`, `http` or `rejected`, or after an HTTP version. Punctuation may
-  stand between them. `API Error: 429`, `status code 429`, `"code": 429` and
+  `status`, `code`, `http` or `rejected`, after `request failed`, or after an HTTP
+  version. Punctuation may stand between them. It also counts at the start of a
+  line that goes on with a JSON body holding `rate_limit_error`, as in
+  `429 {"type":"error","error":{"type":"rate_limit_error"}}`. `API Error: 429`, `status code 429`, `"code": 429` and
   `HTTP/1.1 429` count; `src/foo.rs:429:5`, `line 429` and an id that contains
   `429` do not.
 - `reset in` counts as whole words after `limit` or `quota`, as in
@@ -213,8 +215,9 @@ recipe-runner-rs smoke.yaml
 **Does this retry every failing step?**
 No. Only nonzero-exit failures with a rate-limit signal are eligible. For Codex
 the signal must be in the closing error; for the other programs it may be anywhere
-in the captured output, and `429` and `reset in` need context. Codex stdin, final-file, decoding, and cleanup failures
-are not retried merely because diagnostics contain rate-limit text.
+in the captured output, and `429` and `reset in` need context. Codex stdin,
+final-file, decoding, and cleanup failures are not retried merely because
+diagnostics contain rate-limit text.
 All other non-zero exits fail immediately, exactly as before.
 
 **Is a Codex step at its usage limit started again?**
