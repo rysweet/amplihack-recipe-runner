@@ -593,7 +593,7 @@ impl<A: Adapter> RecipeRunner<A> {
         &self,
         recipe: &Recipe,
         user_context: Option<HashMap<String, Value>>,
-        parent: Option<&RecipeContext>,
+        mut parent: Option<&mut RecipeContext>,
     ) -> RecipeResult {
         // Validate the whole effective recipe before any execution side effects,
         // including for programmatically constructed and inherited recipes.
@@ -628,7 +628,7 @@ impl<A: Adapter> RecipeRunner<A> {
             initial.extend(uc);
         }
         let mut ctx = RecipeContext::new(initial);
-        if let Some(parent) = parent {
+        if let Some(parent) = &parent {
             ctx.inherit_passes(parent);
         }
         let mut returns = Returns::new(recipe);
@@ -918,6 +918,9 @@ impl<A: Adapter> RecipeRunner<A> {
                 let _pre_hook_ok =
                     self.run_hook(&recipe.hooks.pre_step, "pre_step", &step.id, &ctx);
 
+                if let Some(returns) = &returns {
+                    returns.starts(step_idx, &mut ctx);
+                }
                 let mut result = self.execute_step(step, &mut ctx);
                 self.total_steps.set(self.total_steps.get() + 1);
                 if let Some(returns) = &mut returns {
@@ -1050,6 +1053,9 @@ impl<A: Adapter> RecipeRunner<A> {
             }
         }
 
+        if let Some(parent) = &mut parent {
+            parent.settle_as(&ctx);
+        }
         RecipeResult {
             recipe_name: recipe.name.clone(),
             success: success && !self.terminal.is_terminal(),
@@ -1870,9 +1876,16 @@ impl<A: Adapter> RecipeRunner<A> {
 
         // Merge: current context + step-level sub_context overrides
         let mut merged = ctx.to_map();
-        // A name that a return set to null gives way to the child's default,
-        // so that a child starts each pass as it started the first.
-        merged.retain(|k, _| !(ctx.cleared().contains(k) && sub_recipe.context.contains_key(k)));
+        // What a return set to null, and what this step wrote in an earlier
+        // pass, gives way to the child's default, so that the child does not
+        // take its previous decision for a new one.
+        merged.retain(|k, _| !(ctx.gives_way(k) && sub_recipe.context.contains_key(k)));
+        // The child has these from its default or from the step's `context`.
+        let mut parent = ctx.clone();
+        let given = step.sub_context.iter().flat_map(|given| given.keys());
+        for name in sub_recipe.context.keys().chain(given) {
+            parent.settle(name);
+        }
         if let Some(ref sub_ctx) = step.sub_context {
             for (k, v) in sub_ctx {
                 let rendered_value = if let Value::String(s) = v {
@@ -1898,7 +1911,7 @@ impl<A: Adapter> RecipeRunner<A> {
         }
         // The child run has the step's program: its own, or the one it inherits.
         let previous_program = self.program.replace(launch.step.agent_binary.clone());
-        let sub_result = self.execute_with_depth(&sub_recipe, Some(merged), ctx);
+        let sub_result = self.execute_with_depth(&sub_recipe, Some(merged), &mut parent);
         self.program.replace(previous_program);
         #[cfg(unix)]
         {
@@ -1964,6 +1977,7 @@ impl<A: Adapter> RecipeRunner<A> {
             });
         }
 
+        ctx.settle_as(&parent);
         // Merge sub-recipe context back into parent. A child that counts its
         // own passes keeps their number to itself.
         let counts_passes = Returns::new(&sub_recipe).is_some();
@@ -2037,7 +2051,7 @@ impl<A: Adapter> RecipeRunner<A> {
         &self,
         recipe: &Recipe,
         user_context: Option<HashMap<String, Value>>,
-        parent: &RecipeContext,
+        parent: &mut RecipeContext,
     ) -> RecipeResult {
         log::debug!(
             "execute_with_depth: recipe='{}', depth={}",

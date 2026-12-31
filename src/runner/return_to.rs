@@ -228,6 +228,13 @@ impl<'a> Returns<'a> {
         ctx.begin_pass(entry.pass);
     }
 
+    /// The step at `index` starts. What it wrote in an earlier pass has been
+    /// read by the steps before it, so a child recipe need not start with it.
+    pub(super) fn starts(&self, index: usize, ctx: &mut RecipeContext) {
+        let written = self.writers.iter().filter(|(_, writer)| **writer == index);
+        ctx.keep(written.map(|(name, _)| name.clone()));
+    }
+
     /// The step at `index` ended with `status`. Note the names it wrote. When
     /// it wrote none, a value that it kept from an earlier pass becomes null.
     pub(super) fn ended(
@@ -245,6 +252,9 @@ impl<'a> Returns<'a> {
                 *writer != index
             });
             return;
+        }
+        for (name, _) in self.writers.iter().filter(|(_, writer)| **writer == index) {
+            ctx.settle(name);
         }
         let step = &self.recipe.steps[index];
         let mut names = output_names(step, ctx);

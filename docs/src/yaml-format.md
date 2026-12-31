@@ -813,8 +813,25 @@ The returning step keeps its output and what its child exported, so the earlier 
 can read why the run came back. These become `null` when the step is skipped or fails
 in a later pass.
 
-When a child recipe starts, a name that a return set to `null` gives way to the
-default in the child's own `context`. A child so starts each pass with its defaults.
+When a child recipe starts in a later pass, two kinds of name give way to the default
+in the child's own `context`: a name that a return set to `null`, and a name that the
+same recipe step wrote in an earlier pass. A child, the returning one included, so does
+not take its earlier decision for a new one. The other names of the parent override the
+child's defaults as in the first pass. The same holds for a recipe that the child
+starts in turn, until a step sets the name again.
+
+A name that the returning step kept and for which the child has no default carries over
+into the child. If the child does not write it in the new pass, `when` reads the old
+value again. Give the name of the decision a default in the child's `context`, or let
+the child write it in every pass:
+
+```yaml
+name: check
+context: {check_next: ""}
+```
+
+To hand a returning child what it decided before, although it has a default, name it in
+the step's `context`: `context: {check_next: "{{check_next}}"}`.
 
 ### Records, log and recovery
 

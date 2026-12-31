@@ -170,6 +170,9 @@ pub struct RecipeContext {
     counts_passes: bool,
     /// Names that a return set to null and that nothing has set since.
     cleared: BTreeSet<String>,
+    /// Names that the running step wrote in an earlier pass and that nothing
+    /// has set since. A child recipe with a default for one starts with that.
+    kept: BTreeSet<String>,
 }
 
 /// The context name that holds the number of the pass, in a recipe that has a
@@ -187,6 +190,7 @@ impl RecipeContext {
             pass: None,
             counts_passes: false,
             cleared: BTreeSet::new(),
+            kept: BTreeSet::new(),
         }
     }
 
@@ -200,6 +204,34 @@ impl RecipeContext {
             .filter(|key| self.data.get(*key) == Some(&Value::Null))
             .cloned()
             .collect();
+        self.kept = parent.kept.clone();
+    }
+
+    /// The step that starts wrote `names` in an earlier pass.
+    pub(crate) fn keep(&mut self, names: impl IntoIterator<Item = String>) {
+        self.kept.extend(names);
+    }
+
+    /// `name` holds a value like any other from here on.
+    pub(crate) fn settle(&mut self, name: &str) {
+        self.kept.remove(name);
+    }
+
+    /// A child recipe that started with the names of `self` ended with `child`.
+    /// What it set is no longer of an earlier pass, also when the value is the same.
+    pub(crate) fn settle_as(&mut self, child: &Self) {
+        self.kept.retain(|name| child.kept.contains(name));
+    }
+
+    /// Whether `name` was set since `before`, to the value that it had.
+    pub(crate) fn set_again_since(&self, before: &Self, name: &str) -> bool {
+        before.kept.contains(name) && !self.kept.contains(name)
+    }
+
+    /// Whether the value of `name` gives way to a child recipe's default: a
+    /// return set it to null, or the running step wrote it in an earlier pass.
+    pub(crate) fn gives_way(&self, name: &str) -> bool {
+        self.cleared.contains(name) || self.kept.contains(name)
     }
 
     /// Begin pass `number` of this recipe.
@@ -234,6 +266,7 @@ impl RecipeContext {
         if !self.is_own_pass(key) {
             self.data.remove(key);
             self.cleared.remove(key);
+            self.kept.remove(key);
         }
     }
 
@@ -256,6 +289,7 @@ impl RecipeContext {
             return;
         }
         self.cleared.remove(key);
+        self.kept.remove(key);
         self.data.insert(key.to_string(), value);
     }
 

@@ -132,7 +132,7 @@ pub fn finalize(
     let allowed = recipe.recovery.as_ref().map(|p| &p.persist.context);
     let mut delta = BTreeMap::new();
     for (key, value) in after.data() {
-        if before.data().get(key) != Some(value) {
+        if before.data().get(key) != Some(value) || after.set_again_since(before, key) {
             if !allowed.is_some_and(|a| a.contains(key)) {
                 probe.permitted = false;
             } else {

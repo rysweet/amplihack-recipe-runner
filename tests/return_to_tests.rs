@@ -362,6 +362,198 @@ steps:
     );
 }
 
+/// The child writes its decision only when it wants a return, so without its
+/// default it would read `again` in every later pass and never stop.
+#[test]
+fn a_returning_child_starts_a_later_pass_with_its_own_defaults() {
+    let host = Host::new();
+    let decide = r#"
+context: {check_next: ""}
+steps:
+  - {id: see, command: 'echo "child [{{check_next}}] in pass {{recipe_pass}}" >> "$EVENTS"'}
+  - {id: decide, condition: recipe_pass == 1, command: echo again, output: check_next}
+"#;
+    host.recipe("check", &format!("name: check{decide}"));
+    // The same child beneath a recipe that has no default of its own.
+    host.recipe(
+        "wrapper",
+        "name: wrapper\nsteps:\n  - {id: inner, recipe: check}\n",
+    );
+    for child in ["check", "wrapper"] {
+        let run = host.json(&format!(
+            r#"
+name: parent
+recursion: {{max_total_steps: 20}}
+steps:
+  - {{id: prepare, command: 'echo "prepare after [{{{{check_next}}}}]" >> "$EVENTS"'}}
+  - id: check
+    type: recipe
+    recipe: {child}
+    return_to: {{step: prepare, when: "check_next == 'again'"}}
+  - {{id: on, command: 'echo "on [{{{{check_next}}}}]" >> "$EVENTS"'}}
+"#
+        ));
+        assert_eq!(run.code, Some(0), "{child}: {}", run.stderr);
+        assert_eq!(
+            host.events(),
+            [
+                "prepare after []",
+                "child [] in pass 1",
+                "prepare after [again]",
+                "child [] in pass 2",
+                "on []"
+            ],
+            "{child}"
+        );
+        assert_eq!(run.returns(), [json!(["check", "prepare", 2])], "{child}");
+    }
+}
+
+/// A name without a default carries over, and the step's own `context` can hand
+/// the child what it decided before, also for a name with a default.
+#[test]
+fn a_returning_child_reads_an_earlier_value_without_a_default_or_when_given_it() {
+    let host = Host::new();
+    host.recipe(
+        "check",
+        r#"
+name: check
+context: {given: own, plain: own}
+steps:
+  - {id: see, command: 'echo "{{given}} {{plain}} [{{bare}}]" >> "$EVENTS"'}
+  - {id: a, command: 'echo given-{{recipe_pass}}', output: given}
+  - {id: b, command: 'echo plain-{{recipe_pass}}', output: plain}
+  - {id: c, command: 'echo bare-{{recipe_pass}}', output: bare}
+"#,
+    );
+    let run = host.json(
+        r#"
+name: parent
+steps:
+  - {id: start, command: 'true'}
+  - id: check
+    recipe: check
+    context: {given: "{{given}}"}
+    return_to: {step: start, when: recipe_pass < 2}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(host.events(), [" own []", "given-1 own [bare-1]"]);
+}
+
+/// A decision made anew in this pass is not an earlier one, although it is the
+/// same: a later step of the child reads it in place of its default.
+#[test]
+fn a_decision_repeated_beneath_a_returning_child_reaches_the_next_step() {
+    let host = Host::new();
+    host.recipe(
+        "decide",
+        "name: decide\nsteps:\n  - {id: d, command: echo again, output: check_next}\n",
+    );
+    host.recipe(
+        "act",
+        r#"
+name: act
+context: {check_next: none}
+steps:
+  - {id: see, command: 'echo "act on {{check_next}}" >> "$EVENTS"'}
+"#,
+    );
+    host.recipe(
+        "check",
+        "name: check\nsteps:\n  - {id: one, recipe: decide}\n  - {id: two, recipe: act}\n",
+    );
+    let run = host.json(
+        r#"
+name: parent
+steps:
+  - {id: start, command: 'true'}
+  - {id: check, recipe: check, return_to: {step: start, when: recipe_pass < 3}}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(host.events(), ["act on again"; 3]);
+}
+
+/// The same when the step that repeated the decision is restored by a resume.
+#[test]
+fn a_repeated_decision_that_a_resume_restores_reaches_the_next_step() {
+    let host = Host::new();
+    host.recipe(
+        "act",
+        r#"
+name: act
+context: {check_next: none}
+steps:
+  - {id: see, command: 'echo "act on {{check_next}}" >> "$EVENTS"; if [ {{recipe_pass}} = 2 ] && [ -f "$FLAGS/limit" ]; then echo "You''ve hit your session limit" >&2; exit 1; fi'}
+"#,
+    );
+    host.recipe(
+        "check",
+        r#"
+name: check
+recovery: {version: 1, persist: {context: [check_next], outputs: [one]}}
+steps:
+  - {id: one, command: 'echo one >> "$EVENTS"; echo again', output: check_next, recovery: {replay: reuse}}
+  - {id: two, recipe: act}
+"#,
+    );
+    let recipe = r#"
+name: parent
+recovery: {version: 1, persist: {context: [check_next], outputs: [start]}}
+steps:
+  - {id: start, command: 'true', recovery: {replay: reuse}}
+  - {id: check, recipe: check, return_to: {step: start, when: recipe_pass < 2}}
+"#;
+    host.flag("limit", true);
+    let run = host.attempt("a", recipe);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        ["one", "act on again", "one", "act on again"]
+    );
+    host.flag("limit", false);
+    let run = host.attempt("b", recipe);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(host.events(), ["act on again"]);
+}
+
+/// A resume in the second pass gives the returning child the same start.
+#[test]
+fn a_returning_child_starts_with_its_defaults_after_a_resume() {
+    let host = Host::new();
+    host.recipe(
+        "check",
+        r#"
+name: check
+context: {check_next: ""}
+steps:
+  - {id: see, command: 'echo "child [{{check_next}}]" >> "$EVENTS"'}
+  - {id: decide, condition: recipe_pass == 1, command: echo again, output: check_next}
+"#,
+    );
+    let recipe = r#"
+name: parent
+recursion: {max_total_steps: 20}
+recovery: {version: 1, persist: {context: [check_next], outputs: [work]}}
+steps:
+  - id: work
+    command: echo "work [{{check_next}}]" >> "$EVENTS"; if [ {{recipe_pass}} = 2 ] && [ -f "$FLAGS/limit" ]; then echo "You've hit your session limit" >&2; exit 1; fi
+  - id: check
+    type: recipe
+    recipe: check
+    return_to: {step: work, when: "check_next == 'again'"}
+"#;
+    host.flag("limit", true);
+    let run = host.attempt("a", recipe);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(host.events(), ["work []", "child []", "work [again]"]);
+    host.flag("limit", false);
+    let run = host.attempt("b", recipe);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(host.events(), ["work [again]", "child []"]);
+}
+
 #[test]
 fn the_runner_owns_the_name_of_the_pass_only_in_a_recipe_with_the_field() {
     let host = Host::new();
