@@ -371,7 +371,10 @@ and is where the variables are placed on the child environment.
 `CLISubprocessAdapter` runs a launch that names a program on a copy of itself
 with that program. What each program needs for its launch stays in the adapter.
 The runner's `stand_ins` module holds the order of the turns: it launches the
-step, and after a usage or rate limit each stand-in once.
+step, and after a usage or rate limit the next stand-in. It marks each launch that
+another entry can follow with `can_hand_over`, for which the adapter does not retry
+a rate limit. Before the next entry starts, it clears a usage limit that was
+reported to the recovery writer for the step.
 
 ### CLISubprocessAdapter
 
@@ -449,7 +452,8 @@ The private `adapters/codex_exec/` modules divide the attempt by responsibility:
 - `diagnostics.rs` drains both pipes concurrently, retaining 64 KiB tails.
   Stopped readers finish within a 50 ms or 1 MiB additional-read bound. Exit
   classification uses fixed actionable categories, including late stderr
-  rate-limit evidence, without exposing raw provider output or credentials.
+  rate-limit and usage-limit evidence, without exposing raw provider output or
+  credentials.
 - `final_output.rs` validates the opened descriptor using no-follow and
   nonblocking flags, regular-file type, ownership and permissions. Metadata
   checks and a limit-plus-one read enforce the 10,000,000-byte output bound

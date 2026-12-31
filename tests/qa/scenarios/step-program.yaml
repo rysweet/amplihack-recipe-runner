@@ -1,5 +1,5 @@
 name: Program and stand-ins of an agent step
-description: Run the candidate CLI with a small stand-in launcher. One step names its program, one goes to a stand-in after a usage limit, and an unknown program is refused before a launch (requires bash, diff, grep and mktemp).
+description: Run the candidate CLI with a small stand-in launcher. One step names its program, one goes to a stand-in after a usage or rate limit, and an unknown program is refused before a launch (requires bash, diff, grep and mktemp).
 version: "1.0.0"
 config:
   timeout: 60000

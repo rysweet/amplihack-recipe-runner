@@ -442,7 +442,8 @@ retried and `AMPLIHACK_RATELIMIT_FALLBACK_AUTO_MODEL` is set, the final attempt
 is launched with `--model auto` whatever the step resolved. The record keeps the
 step's resolved model, because that is what the step asked for. Anyone costing a
 run from records should know that the last attempt of a rate-limited step may
-have run on a different model.
+have run on a different model. An entry that a stand-in can follow is launched once
+and always with its own model.
 
 ### Where a record is observed
 

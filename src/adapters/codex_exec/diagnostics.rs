@@ -114,6 +114,31 @@ pub(super) fn ended_at_rate_limit(status: std::process::ExitStatus, diagnostic: 
         })
 }
 
+/// The category of a run that ended at a usage limit. It holds a sentence that
+/// [`crate::adapters::mentions_usage_limit`] reads.
+#[cfg(unix)]
+pub(super) const USAGE_LIMIT: &str =
+    "Codex reported: you've reached your usage limit; wait for its reset or use another account";
+
+/// Whether a failed run ended at the usage limit of the account. As for a rate
+/// limit, only the closing error says so. It must open with the sentence of
+/// Codex: another text may quote one.
+#[cfg(unix)]
+pub(super) fn ended_at_usage_limit(status: std::process::ExitStatus, diagnostic: &str) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal().is_none()
+        && trusted_directory_failure(diagnostic).is_none()
+        && closing_error(diagnostic).is_some_and(|error| {
+            let error = error.to_lowercase().replace('\u{2019}', "'");
+            [
+                "you've hit your usage limit",
+                "usage limit reached. you've reached your usage limit",
+            ]
+            .iter()
+            .any(|sentence| error.starts_with(sentence))
+        })
+}
+
 // Emit only fixed categories: arbitrary service output may contain credentials or prompts.
 pub(super) fn classify_failure(diagnostic: &str, rate_limited: bool) -> &'static str {
     if let Some(category) = trusted_directory_failure(diagnostic) {

@@ -1199,7 +1199,8 @@ for it.
 
 Agent steps automatically retry on transient provider rate limits with bounded
 exponential backoff. Tune the behavior with these variables (see
-[Rate-Limit Handling](rate-limit-handling.md) for full details):
+[Rate-Limit Handling](rate-limit-handling.md) for full details). An entry that a
+[stand-in](yaml-format.md#stand-ins-for-a-step-stand_ins) can follow is not retried:
 
 | Variable | Default | Description |
 |---|---|---|

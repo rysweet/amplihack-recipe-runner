@@ -16,11 +16,15 @@ use std::process::Command;
 /// The runner reads this client text as a spent allowance.
 const USAGE_LIMIT: &str = "You've hit your session limit";
 const WAIT: &str = "AMPLIHACK_USAGE_LIMIT_WAIT";
+const OVERFLOW: &str = "AMPLIHACK_OVERFLOW_HARNESSES";
+const EFFORT: &str = "AMPLIHACK_STEP_EFFORT";
+const RETRIES: &str = "AMPLIHACK_RATELIMIT_MAX_RETRIES";
 const PROGRAM: &str = "AMPLIHACK_AGENT_BINARY";
 
 /// Call `n` writes `argv-<n>` (NUL-separated), `env-<n>` and `stdin-<n>`.
 /// The files `fail-<program>[-<model>]` and `answer-<program>[-<model>]`
-/// choose the outcome; without one the answer is `from <program>`.
+/// choose the outcome; without one the answer is `from <program>`. A script
+/// `report-<program>` runs before the outcome, with the call's environment.
 const LAUNCHER: &str = r#"#!/bin/sh
 d=$(cd "$(dirname "$0")/.." && pwd)
 n=$(($(cat "$d/count" 2>/dev/null || echo 0) + 1))
@@ -34,6 +38,9 @@ for a in "$@"; do
   [ "$prev" = --model ] && model=$a
   prev=$a
 done
+if [ -f "$d/report-$program" ]; then
+  sh "$d/report-$program" >&2 || { echo "the report failed" >&2; exit 1; }
+fi
 for name in "$program-$model" "$program"; do
   if [ -f "$d/fail-$name" ]; then cat "$d/fail-$name" >&2; exit 1; fi
 done
@@ -43,6 +50,9 @@ for name in "$program" "$program-$model"; do
 done
 if [ -n "$final" ]; then printf '%s' "$answer" > "$final"; else printf '%s' "$answer"; fi
 "#;
+
+/// Tells the launcher's report test what to do. Unset in an ordinary test run.
+const REPORT: &str = "STEP_PROGRAM_TESTS_REPORT";
 
 struct Host {
     _tmp: tempfile::TempDir,
@@ -88,6 +98,21 @@ impl Host {
         self
     }
 
+    /// Calls for `program` first run this test binary's
+    /// `launcher_reports_to_the_recovery_writer` with `report`.
+    fn reports(self, program: &str, report: &str) -> Self {
+        let test = std::env::current_exe().unwrap();
+        std::fs::write(
+            self.root.join(format!("report-{program}")),
+            format!(
+                "{REPORT}={report} exec '{}' --exact launcher_reports_to_the_recovery_writer\n",
+                test.display()
+            ),
+        )
+        .unwrap();
+        self
+    }
+
     fn run(&self, recipe: &str, args: &[&str], parent: &[(&str, &str)]) -> Run {
         let path = self.root.join("work/recipe.yaml");
         std::fs::write(&path, recipe).unwrap();
@@ -106,7 +131,8 @@ impl Host {
             .env("HOME", &self.root)
             .env("TMPDIR", self.root.join("tmp"))
             .env("RECIPE_RUNNER_NO_UPDATE_CHECK", "1")
-            .env("AMPLIHACK_RATELIMIT_MAX_RETRIES", "0")
+            .env(RETRIES, "0")
+            .env("AMPLIHACK_RATELIMIT_BASE_DELAY_SECS", "0")
             .envs(parent.iter().copied())
             .output()
             .unwrap();
@@ -161,6 +187,11 @@ impl Run {
     fn succeeded(&self) -> bool {
         assert!(!self.result.is_null(), "no JSON result: {}", self.stderr);
         self.result["success"] == true
+    }
+
+    /// Why the last turn of the step was taken.
+    fn reason(&self, id: &str) -> Option<&str> {
+        self.step(id)["turns"].as_array()?.last()?["reason"].as_str()
     }
 
     fn step(&self, id: &str) -> &Value {
@@ -337,7 +368,11 @@ fn a_recipe_without_the_fields_gives_the_same_arguments_and_environment() {
         let run = host.run(
             recipe,
             &["--agent-binary", program],
-            &[("AMPLIHACK_TREE_ID", "tree"), (WAIT, "3600")],
+            &[
+                ("AMPLIHACK_TREE_ID", "tree"),
+                (WAIT, "3600"),
+                (OVERFLOW, "copilot"),
+            ],
         );
         assert!(run.succeeded(), "{}", run.result);
         assert_eq!(host.calls(), 1);
@@ -366,8 +401,10 @@ fn a_recipe_without_the_fields_gives_the_same_arguments_and_environment() {
             ("HOME", home.as_str()),
             ("TMPDIR", tmp.as_str()),
             ("RECIPE_RUNNER_NO_UPDATE_CHECK", "1"),
-            ("AMPLIHACK_RATELIMIT_MAX_RETRIES", "0"),
+            (RETRIES, "0"),
+            ("AMPLIHACK_RATELIMIT_BASE_DELAY_SECS", "0"),
             (WAIT, "3600"),
+            (OVERFLOW, "copilot"),
             ("AMPLIHACK_TREE_ID", "tree"),
             ("AMPLIHACK_SESSION_DEPTH", "1"),
             ("AMPLIHACK_MAX_DEPTH", "6"),
@@ -480,45 +517,368 @@ steps:
     assert_eq!(host.env(1)[WAIT], "0");
     assert_eq!(host.env(2)[WAIT], "0");
     assert_eq!(host.env(3)[WAIT], "60");
-    // A key left out takes the value of the step.
-    assert!(host.argv(2).contains(&"first-model".to_owned()));
     let record = run.step("review");
     assert_eq!(record["agent_binary"], "copilot");
     assert_eq!(record["model"], "second-model");
-    assert_eq!(record["turns"][1]["effort"], "high");
     assert_eq!(record["turns"][2]["effort"], "low");
     assert_eq!(record["turns"].as_array().unwrap().len(), 3);
 }
 
 #[test]
-fn a_rate_limit_that_outlasts_the_retries_gives_the_step_to_the_next_entry() {
+fn a_successful_answer_that_mentions_a_limit_is_an_answer() {
+    for text in [
+        USAGE_LIMIT,
+        "You've hit your weekly limit",
+        "You've hit your usage limit",
+    ] {
+        for program in ["claude", "codex"] {
+            let host = Host::new().answers(program, text);
+            let run = host.run(ONE_STAND_IN, &["--agent-binary", program], &[]);
+            assert!(run.succeeded(), "{}", run.result);
+            assert_eq!(host.programs(), [program]);
+            assert_eq!(run.step("review")["output"], text);
+        }
+    }
+}
+
+/// A step of the program of the run, and one stand-in.
+const ONE_STAND_IN: &str = r#"
+name: r
+steps:
+  - {id: review, type: agent, prompt: hi, stand_ins: [{agent_binary: copilot}]}
+"#;
+
+/// The texts, each the failure of the first entry, after which the stand-in did
+/// not take the step for a usage limit.
+fn not_handed_on<'a>(program: &str, texts: &[&'a str]) -> Vec<&'a str> {
+    texts
+        .iter()
+        .copied()
+        .filter(|text| {
+            let host = Host::new().fails(program, text);
+            let run = host.run(ONE_STAND_IN, &["--agent-binary", program], &[]);
+            host.programs() != [program, "copilot"]
+                || !run.succeeded()
+                || run.reason("review") != Some("usage_limit")
+        })
+        .collect()
+}
+
+#[test]
+fn every_limit_sentence_of_claude_gives_the_step_to_the_next_entry() {
+    let missed = not_handed_on(
+        "claude",
+        &[
+            "You've hit your session limit · resets 3pm (UTC)",
+            "You've hit your weekly limit · resets Jan 5, 3pm (UTC)",
+            "You\u{2019}ve hit your weekly limit · resets Jan 5, 3pm (UTC)",
+            "You've hit your 5-hour limit · resets 3pm (UTC)",
+            "You've hit your usage limit · resets 3pm (UTC)",
+            "You've hit your Opus limit · resets Jan 5, 3pm (UTC)",
+            "You've hit your Sonnet limit · resets Jan 5, 3pm (UTC)",
+            "You've hit your Fable limit · resets Jan 5, 3pm (UTC)",
+            "You've hit your org's monthly spend limit · resets Feb 1",
+            // The launcher waits at any limit in this form, whatever its name.
+            "You've hit your monthly limit · resets Feb 1",
+            "  You\u{2019}ve hit your Haiku limit · resets Jan 5, 3pm (UTC)",
+            "Claude AI usage limit reached|1767625200",
+        ],
+    );
+    assert!(missed.is_empty(), "not read as a usage limit: {missed:#?}");
+}
+
+#[test]
+fn every_limit_sentence_of_codex_gives_the_step_to_the_next_entry() {
+    let missed = not_handed_on(
+        "codex",
+        &[
+            "transcript\nERROR: You've hit your usage limit. Try again in 3 hours.\n",
+            "transcript\nERROR: You\u{2019}ve hit your usage limit.\ntokens used\n1,234\n",
+            "transcript\nERROR: Usage limit reached. You've reached your usage limit.\n",
+        ],
+    );
+    assert!(missed.is_empty(), "not read as a usage limit: {missed:#?}");
+}
+
+#[test]
+fn a_failure_that_only_mentions_a_limit_ends_the_step() {
     for (program, text) in [
-        ("claude", "429 Too Many Requests"),
-        ("codex", "transcript\nERROR: 429 Too Many Requests"),
+        ("claude", "Opus limit reached · now using Sonnet"),
+        ("claude", "the page describes the weekly limit"),
+        ("claude", "You've hit your daily limit"),
+        ("claude", "You've hit your hourly limit"),
+        (
+            "claude",
+            "the page says You've hit your monthly limit · resets Feb 1",
+        ),
+        ("claude", "Claude AI usage limit reached"),
+        ("claude", "Claude AI usage limit reached|soon"),
+        (
+            "claude",
+            "it prints Claude AI usage limit reached|1767625200",
+        ),
+        (
+            "claude",
+            "You've hit your stride\nthe spend limit is a setting",
+        ),
+        (
+            "codex",
+            "You've hit your usage limit\nERROR: the model is not supported",
+        ),
+        (
+            "codex",
+            "transcript\nERROR: the page says You've hit your usage limit",
+        ),
+        (
+            "codex",
+            "transcript\nERROR: Your workspace is out of credits.",
+        ),
     ] {
         let host = Host::new().fails(program, text);
-        let run = host.run(
-            "name: r\nsteps:\n  - {id: review, type: agent, prompt: hi, stand_ins: [{agent_binary: copilot}]}\n",
-            &["--agent-binary", program],
-            &[],
-        );
-        assert!(run.succeeded(), "{}", run.result);
-        assert_eq!(host.programs(), [program, "copilot"]);
-        assert_eq!(run.step("review")["turns"][1]["reason"], "rate_limit");
+        let run = host.run(ONE_STAND_IN, &["--agent-binary", program], &[]);
+        assert!(!run.succeeded(), "{text}");
+        assert_eq!(host.programs(), [program], "{text}");
     }
 }
 
 #[test]
-fn a_successful_answer_that_mentions_a_limit_is_an_answer() {
-    let host = Host::new().answers("claude", USAGE_LIMIT);
+fn an_entry_for_another_program_starts_without_the_model_and_effort_of_the_step() {
+    // The step, the entry, and the model and effort of the entry's launch.
+    let own = (Some("first-model"), Some("high"));
+    for (step, entry, expected) in [
+        ("", "{agent_binary: copilot}", (None, None)),
+        ("", "{agent_binary: copilot, model: ''}", (None, None)),
+        (
+            "",
+            "{model: second-model, agent_binary: copilot}",
+            (Some("second-model"), None),
+        ),
+        (
+            "",
+            "{effort: low, agent_binary: copilot}",
+            (None, Some("low")),
+        ),
+        ("", "{}", own),
+        ("", "{agent_binary: ''}", own),
+        ("", "{agent_binary: claude}", own),
+        ("", "{model: second-model}", (Some("second-model"), own.1)),
+        ("agent_binary: codex", "{agent_binary: ' codex '}", own),
+        (
+            "agent_binary: codex",
+            "{agent_binary: claude}",
+            (None, None),
+        ),
+    ] {
+        // The second launch may be limited too: the test reads how it started.
+        let host = Host::new()
+            .fails("claude", USAGE_LIMIT)
+            .fails("codex", "transcript\nERROR: 429 Too Many Requests");
+        host.run(
+            &format!(
+                "name: r\nsteps:\n  - id: review\n    type: agent\n    prompt: hi\n    \
+                 model: first-model\n    effort: high\n    stand_ins: [{entry}]\n    {step}\n"
+            ),
+            &[],
+            &[],
+        );
+        assert_eq!(host.calls(), 2, "{step} {entry}");
+        let argv = host.argv(2);
+        let model = argv
+            .iter()
+            .position(|arg| arg == "--model")
+            .map(|at| argv[at + 1].as_str());
+        let env = host.env(2);
+        let effort = env.get(EFFORT).map(String::as_str);
+        assert_eq!((model, effort), expected, "{step} {entry}");
+    }
+}
+
+#[test]
+fn an_entry_that_another_can_follow_is_launched_once_at_a_rate_limit() {
+    for (program, text) in [
+        ("claude", "429 Too Many Requests"),
+        ("codex", "transcript\nERROR: 429 Too Many Requests"),
+    ] {
+        let args = ["--agent-binary", program];
+        let retries = [(RETRIES, "2")];
+
+        let host = Host::new().fails(program, text);
+        let run = host.run(ONE_STAND_IN, &args, &retries);
+        assert!(run.succeeded(), "{}", run.result);
+        assert_eq!(host.programs(), [program, "copilot"]);
+        assert_eq!(run.reason("review"), Some("rate_limit"));
+
+        // The last entry is retried as a step without stand-ins is.
+        let host = Host::new()
+            .fails(program, text)
+            .fails("copilot", "429 Too Many Requests");
+        let run = host.run(ONE_STAND_IN, &args, &retries);
+        assert!(!run.succeeded());
+        assert_eq!(host.programs(), [program, "copilot", "copilot", "copilot"]);
+
+        let host = Host::new().fails(program, text);
+        let run = host.run(
+            "name: r\nsteps:\n  - {id: review, type: agent, prompt: hi}\n",
+            &args,
+            &retries,
+        );
+        assert!(!run.succeeded());
+        assert_eq!(host.programs(), [program; 3]);
+    }
+}
+
+#[test]
+fn the_single_launch_of_an_entry_that_another_can_follow_keeps_its_model() {
+    for retries in ["0", "2"] {
+        let host = Host::new().fails("claude", "429 Too Many Requests");
+        host.run(
+            "name: r\nsteps:\n  - {id: review, type: agent, prompt: hi, model: first-model, stand_ins: [{agent_binary: copilot}]}\n",
+            &[],
+            &[
+                (RETRIES, retries),
+                ("AMPLIHACK_RATELIMIT_FALLBACK_AUTO_MODEL", "1"),
+            ],
+        );
+        assert_eq!(host.programs(), ["claude", "copilot"]);
+        assert!(host.argv(1).contains(&"first-model".to_owned()));
+        assert!(!host.argv(1).contains(&"auto".to_owned()));
+    }
+}
+
+#[test]
+fn the_launchers_overflow_is_off_for_every_entry_of_a_step_with_stand_ins() {
+    let host = Host::new()
+        .fails("claude", USAGE_LIMIT)
+        .fails("gemini", USAGE_LIMIT);
     let run = host.run(
-        "name: r\nsteps:\n  - {id: review, type: agent, prompt: hi, stand_ins: [{agent_binary: codex}]}\n",
+        r#"
+name: r
+steps:
+  - id: review
+    type: agent
+    prompt: hi
+    env: {AMPLIHACK_OVERFLOW_HARNESSES: codex}
+    stand_ins: [{agent_binary: gemini}, {agent_binary: copilot}]
+"#,
         &[],
-        &[],
+        &[(OVERFLOW, "codex")],
     );
     assert!(run.succeeded(), "{}", run.result);
-    assert_eq!(host.programs(), ["claude"]);
-    assert_eq!(run.step("review")["output"], USAGE_LIMIT);
+    assert_eq!(host.programs(), ["claude", "gemini", "copilot"]);
+    for call in 1..=3 {
+        assert_eq!(host.env(call)[OVERFLOW], "off", "launch {call}");
+    }
+}
+
+#[test]
+fn the_launchers_overflow_is_off_for_a_step_that_names_only_its_program() {
+    for parent in [&[][..], &[(OVERFLOW, "codex")][..]] {
+        let host = Host::new();
+        let run = host.run(
+            "name: r\nsteps:\n  - {id: review, type: agent, prompt: hi, agent_binary: gemini}\n",
+            &[],
+            parent,
+        );
+        assert!(run.succeeded(), "{}", run.result);
+        assert_eq!(host.programs(), ["gemini"]);
+        assert_eq!(host.env(1).get(OVERFLOW).map(String::as_str), Some("off"));
+    }
+}
+
+#[test]
+fn the_launchers_overflow_is_left_alone_for_a_step_that_names_neither() {
+    let host = Host::new().child(
+        "child",
+        "name: child\nsteps:\n  - {id: inherits, type: agent, prompt: hi}\n",
+    );
+    let recipe = r#"
+name: r
+context: {reviewer: ""}
+steps:
+  - {id: plain, type: agent, prompt: hi}
+  - {id: empty, type: agent, prompt: hi, agent_binary: "{{reviewer}}", stand_ins: []}
+  - {id: nested, type: recipe, recipe: child, agent_binary: codex}
+"#;
+    let run = host.run(recipe, &["-R", "."], &[]);
+    assert!(run.succeeded(), "{}", run.result);
+    let run = host.run(recipe, &["-R", "."], &[(OVERFLOW, "copilot")]);
+    assert!(run.succeeded(), "{}", run.result);
+    assert_eq!(host.calls(), 6);
+    for call in 1..=3 {
+        assert!(!host.env(call).contains_key(OVERFLOW), "launch {call}");
+        assert_eq!(host.env(call + 3)[OVERFLOW], "copilot");
+    }
+}
+
+/// Not a test of its own: a stand-in launcher runs it to report as amplihack
+/// does. See [`Host::reports`].
+#[test]
+fn launcher_reports_to_the_recovery_writer() {
+    use recipe_runner_rs::recovery::{
+        ipc::{Client, notify},
+        model::Outcome,
+    };
+    let Ok(report) = std::env::var(REPORT) else {
+        return;
+    };
+    let client = Client::from_environment().unwrap().expect("an attachment");
+    match report.as_str() {
+        "limit" => notify(Outcome::UsageLimit).unwrap(),
+        // The launcher renews before it tries again, which revokes the
+        // attachment that the runner gave it.
+        "renewed-limit" => client
+            .renew()
+            .unwrap()
+            .outcome(Outcome::UsageLimit)
+            .unwrap(),
+        // Succeeds only with an attachment that is still valid.
+        "running" => notify(Outcome::Running).unwrap(),
+        other => panic!("unknown report {other}"),
+    }
+}
+
+#[test]
+fn a_limit_reported_for_one_entry_is_not_the_cause_of_a_later_ordinary_failure() {
+    use recipe_runner_rs::recovery::{
+        admission::Admission,
+        model::{Outcome, Tree},
+        private_fs::{Directory, parse},
+    };
+    for (report, stand_in, cause) in [
+        ("limit", "the file does not exist", None),
+        ("renewed-limit", "the file does not exist", None),
+        ("limit", USAGE_LIMIT, Some("usage_limit")),
+    ] {
+        let mut host = Host::new()
+            .fails("claude", USAGE_LIMIT)
+            .reports("claude", report)
+            .fails("copilot", stand_in);
+        // A stand-in that is limited reports it; another one shows that its
+        // attachment is valid only in the case that revoked the first.
+        host = match (report, cause) {
+            (_, Some(_)) => host.reports("copilot", "limit"),
+            ("renewed-limit", _) => host.reports("copilot", "running"),
+            _ => host,
+        };
+        let state = host.root.join("state");
+        let dir = state.join("runs/a");
+        Directory::open(&state, true).unwrap();
+        Directory::open(&dir, true).unwrap();
+        let admission =
+            Admission::begin(&state, &dir, Some("one"), false, "settings".into()).unwrap();
+        let descriptor = admission.descriptor_path().display().to_string();
+        let run = host.run(ONE_STAND_IN, &["--recovery-descriptor", &descriptor], &[]);
+
+        assert!(!run.succeeded());
+        assert_eq!(host.programs(), ["claude", "copilot"]);
+        let error = run.step("review")["error"].as_str().unwrap();
+        assert!(!error.contains("the report failed"), "{error}");
+        assert!(error.contains(stand_in), "{error}");
+        assert_eq!(run.result["failure_cause"]["class"].as_str(), cause);
+        let stored = std::fs::read(admission.descriptor.directory.join("tree.json")).unwrap();
+        let tree: Tree = parse(&stored).unwrap();
+        assert_eq!(tree.outcome == Outcome::UsageLimit, cause.is_some());
+    }
 }
 
 #[test]

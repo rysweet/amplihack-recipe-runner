@@ -37,8 +37,9 @@ same step with bounded exponential backoff before giving up with a clear error.
      backoff delay, then **retry the same step**.
 4. **Bound the work.** After the configured number of retries is exhausted, the
    runner stops and **fails explicitly** — it never loops forever. A step with
-   [`stand_ins`](yaml-format.md#stand-ins-for-a-step-stand_ins) then goes to its
-   next entry, which has the same bounded retries.
+   [`stand_ins`](yaml-format.md#stand-ins-for-a-step-stand_ins) makes these
+   retries only for its last entry. Any entry before it is launched once, with its
+   own model, and its first rate limit gives the step to the next entry.
 
 Rate-limit handling bounds executions to `1 + max_retries` per adapter call;
 recipe JSON repair can invoke the adapter again. The timeout applies separately
@@ -69,7 +70,10 @@ These failures are not rate limits:
 - A run with no `ERROR: ` line, or one that a signal ended.
 - A spent allowance: a closing error that contains `usage limit`,
   `usage_limit_exceeded` or `out of credits`, even if it also contains a text from
-  the list above. The step starts once and fails.
+  the list above. The step starts once and fails. When the error opens with the
+  [usage limit sentence of Codex](yaml-format.md#stand-ins-for-a-step-stand_ins),
+  the failure says that the usage limit is reached, and a stand-in can take the
+  step.
 - A rejected working directory (`Not inside a trusted directory ...`).
 
 ### Claude, Copilot and other programs
@@ -169,7 +173,7 @@ exactly these keys and apply exactly these defaults.
 
 | Variable | Default | Description |
 |---|---|---|
-| `AMPLIHACK_RATELIMIT_MAX_RETRIES` | `5` | Maximum retries **after** the initial attempt. Total executions are `1 + this`. Clamped to a hard ceiling of `100` to bound the worst-case budget. |
+| `AMPLIHACK_RATELIMIT_MAX_RETRIES` | `5` | Maximum retries **after** the initial attempt. Total executions are `1 + this`. Not used for an entry that a stand-in can follow. Clamped to a hard ceiling of `100` to bound the worst-case budget. |
 | `AMPLIHACK_RATELIMIT_BASE_DELAY_SECS` | `60` | Base backoff window in seconds. `0` makes all waits instant (used by tests). |
 | `AMPLIHACK_RATELIMIT_MAX_DELAY_SECS` | `600` | Upper cap on any single backoff delay. Enforced to be `≥ base_delay`. |
 | `AMPLIHACK_RATELIMIT_FALLBACK_AUTO_MODEL` | _unset_ | When non-empty, force `--model auto` on the final Claude/Copilot retry; Codex is excluded. |
@@ -203,7 +207,8 @@ recipe-runner-rs smoke.yaml
 | Claude/Copilot exits `0` | Existing success and output-capture behavior. |
 | Codex exits `0` | Succeeds only after complete stdin delivery, lifecycle cleanup, and final-file validation. Empty final files succeed; missing, unsafe, unreadable, invalid UTF-8, or oversized files fail. |
 | Codex fails with rate-limit text only in its transcript | Not a rate-limit signal; the step starts once and fails. |
-| Codex closes with a spent allowance (usage limit or credits) | Not a rate-limit signal; the step starts once and fails. |
+| Codex closes with a spent allowance (usage limit or credits) | Not a rate-limit signal; the step starts once and fails. A usage limit gives the step to its next stand-in. |
+| An entry that a stand-in can follow meets a rate limit | No retry; the next entry takes the step. |
 | Another program fails with `429` or `reset in` without the context above | Not a rate-limit signal; the step starts once and fails. |
 | Non-zero exit, **no** rate-limit signal | Fail fast; Codex reports exit status and a fixed, credential-safe failure classification. Claude/Copilot retain `amplihack <cli> failed (exit N)`. |
 | Non-zero exit **with** rate-limit signal, retries remain | Backoff and retry the same step; Codex logs an attempt warning, while Claude/Copilot retain their existing banner. |
@@ -222,8 +227,8 @@ diagnostics contain rate-limit text.
 All other non-zero exits fail immediately, exactly as before.
 
 **Is a Codex step at its usage limit started again?**
-No. A short wait does not restore a spent allowance, so the step starts once and
-the failure reaches the caller at once.
+No. A short wait does not restore a spent allowance, so the step starts once. The
+next stand-in takes the step, or the failure reaches the caller at once.
 
 **Can it loop forever?**
 No. Executions are bounded to `1 + max_retries`, and `max_retries` is clamped to a

@@ -113,7 +113,9 @@ running with the same account’s privileges.
 
 The trusted host supervisor calls `Client::outcome(UsageLimit)` before waiting.
 A retry renews its attachment, durably changes status to running and revokes stale
-updates. Successful work and root finalization supersede old blockage. After the
+updates. Successful work and root finalization supersede old blockage. The runner
+renews the attachment of a step before a stand-in takes it, so a limit reported for
+an earlier entry is not the cause of a later ordinary failure. After the
 runner writer exits, the admitting host can finalize through `Admission::finish`
 using its trusted failure classifier. Unknown termination without current durable
 limit evidence starts fresh.

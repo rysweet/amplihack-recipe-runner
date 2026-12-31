@@ -1,4 +1,6 @@
-use super::super::diagnostics::{classify_failure, drain_diagnostics, ended_at_rate_limit};
+use super::super::diagnostics::{
+    USAGE_LIMIT, classify_failure, drain_diagnostics, ended_at_rate_limit, ended_at_usage_limit,
+};
 use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
 
 /// Whether a run that exited with status 1 ended at a rate limit.
@@ -46,9 +48,31 @@ fn a_spent_allowance_is_no_rate_limit() {
 }
 
 #[test]
-fn a_trust_failure_is_no_rate_limit() {
-    assert!(!limited(
-        "Not inside a trusted directory and --skip-git-repo-check was not specified.\nERROR: rate limit"
+fn only_a_closing_error_that_opens_with_the_sentence_is_a_usage_limit() {
+    let exited = ExitStatus::from_raw(1 << 8);
+    let sentence = "transcript\nERROR: You've hit your usage limit.";
+    assert!(ended_at_usage_limit(exited, sentence));
+    assert!(!ended_at_usage_limit(ExitStatus::from_raw(9), sentence));
+    for stderr in [
+        "transcript\nYou've hit your usage limit.",
+        "transcript\nERROR: You've hit your usage limit.\nmore\nERROR: other",
+        "transcript\nERROR: the page says: You've hit your usage limit.",
+        "transcript\nERROR: 429: usage_limit_exceeded",
+        "transcript\nERROR: Your workspace is out of credits.",
+    ] {
+        assert!(!ended_at_usage_limit(exited, stderr), "matched: {stderr:?}");
+    }
+    assert!(crate::adapters::mentions_usage_limit(USAGE_LIMIT));
+}
+
+#[test]
+fn a_trust_failure_is_no_limit() {
+    let rejected =
+        "Not inside a trusted directory and --skip-git-repo-check was not specified.\nERROR: ";
+    assert!(!limited(&format!("{rejected}rate limit")));
+    assert!(!ended_at_usage_limit(
+        ExitStatus::from_raw(1 << 8),
+        &format!("{rejected}You've hit your usage limit.")
     ));
 }
 

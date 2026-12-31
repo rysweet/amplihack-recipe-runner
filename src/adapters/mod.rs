@@ -17,21 +17,57 @@ use std::fmt;
 /// come back as a failure, so that the next stand-in can take the step.
 pub const USAGE_LIMIT_WAIT_ENV: &str = "AMPLIHACK_USAGE_LIMIT_WAIT";
 
+/// The programs on which the launcher may run a step again when the step's own
+/// cannot run it. The runner sets [`OVERFLOW_OFF`] for a step that names its
+/// program or its stand-ins, so that only the recipe decides who takes the step
+/// and the step's record names the program that ran.
+pub const OVERFLOW_ENV: &str = "AMPLIHACK_OVERFLOW_HARNESSES";
+
+/// The value of [`OVERFLOW_ENV`] that keeps a step on its program.
+pub const OVERFLOW_OFF: &str = "off";
+
 /// A rate limit that outlasted the short retries.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct PersistentRateLimit(pub String);
 
 /// Whether a failure text holds a client's report of a spent allowance.
+///
+/// Only the sentence of a stop counts. A client also names a limit in a notice
+/// after which it goes on, such as "Opus limit reached". A line in one of the
+/// two forms at which the launcher waits for Claude Code counts whatever limit
+/// it names: without stand-ins, the same step would wait there.
 pub(crate) fn mentions_usage_limit(text: &str) -> bool {
-    let text = text.to_lowercase();
-    [
-        "you've hit your session limit",
-        "you've hit your limit",
-        "you've reached your usage limit",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase))
+    const STOPPED: &str = "you've hit your ";
+    let text = text.to_lowercase().replace('\u{2019}', "'");
+    text.contains("you've reached your usage limit")
+        || text.match_indices(STOPPED).any(|(at, _)| {
+            let rest = &text[at + STOPPED.len()..];
+            [
+                "limit",
+                "session limit",
+                "5-hour limit",
+                "weekly limit",
+                "usage limit",
+                "opus limit",
+                "sonnet limit",
+                "fable limit",
+            ]
+            .iter()
+            .any(|limit| rest.starts_with(limit))
+                // Whose spend limit it is stands in between.
+                || rest
+                    .lines()
+                    .next()
+                    .is_some_and(|line| line.contains("spend limit"))
+        })
+        || text.lines().map(str::trim).any(|line| {
+            line.strip_prefix(STOPPED)
+                .is_some_and(|rest| rest.contains("limit") && rest.contains('\u{b7}'))
+                || line
+                    .strip_prefix("claude ai usage limit reached|")
+                    .is_some_and(|reset| reset.starts_with(|c: char| c.is_ascii_digit()))
+        })
 }
 
 /// The limit that ended a failed agent turn, if one did.
@@ -138,11 +174,15 @@ pub struct AgentLaunch {
     /// allow-list filter. The parser has already checked every pair with
     /// [`crate::models::check_step_env`]; empty for a step without `env`. On a
     /// turn that a stand-in can follow, the runner also sets
-    /// [`USAGE_LIMIT_WAIT_ENV`] to `0` here.
+    /// [`USAGE_LIMIT_WAIT_ENV`] to `0` here, and for a step that names its
+    /// program or its stand-ins [`OVERFLOW_ENV`] to [`OVERFLOW_OFF`].
     pub env: HashMap<String, String>,
     /// The program for this launch, when the step names or inherits one.
     /// Absent means the adapter's own program.
     pub agent_binary: Option<String>,
+    /// Whether another entry takes the step when this launch meets a limit. An
+    /// adapter then reports a rate limit at once and does not retry it.
+    pub can_hand_over: bool,
 }
 
 impl AgentLaunch {
@@ -238,6 +278,7 @@ impl fmt::Debug for AgentLaunch {
             .field("timeout", &self.timeout)
             .field("env_len", &self.env.len())
             .field("agent_binary", &self.agent_binary)
+            .field("can_hand_over", &self.can_hand_over)
             .finish()
     }
 }
@@ -345,6 +386,7 @@ mod tests {
             timeout: None,
             env: HashMap::new(),
             agent_binary: None,
+            can_hand_over: false,
         }
     }
 

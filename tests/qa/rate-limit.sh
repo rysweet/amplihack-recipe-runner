@@ -57,7 +57,7 @@ ERROR: the model is not supported
 tokens used
 1,234
 STDERR
-check "usage limit" 1 "unclassified" <<'STDERR'
+check "usage limit" 1 "reached your usage limit" <<'STDERR'
 exec
 ls /tmp/a69b0daf-e8fb-4f6c-88cb-74f429ecfbf2
 ERROR: You've hit your usage limit. Try again later.
