@@ -266,6 +266,16 @@ impl RecipeContext {
         self.cleared.insert(key.to_string());
     }
 
+    /// Set to null what the running step wrote in an earlier pass and nothing has
+    /// set since.
+    pub(crate) fn clear_earlier(&mut self) {
+        let kept = self.kept.iter().filter(|(_, earlier)| **earlier);
+        let names: Vec<String> = kept.map(|(name, _)| name.clone()).collect();
+        for name in names {
+            self.clear(&name);
+        }
+    }
+
     /// Names that a return set to null and that nothing has set since.
     pub(crate) fn cleared(&self) -> &BTreeSet<String> {
         &self.cleared
@@ -292,14 +302,17 @@ impl RecipeContext {
     }
 
     /// Store a value at the top level of the context. The number of the pass
-    /// stays as it is in a recipe that counts its passes.
+    /// stays as it is in a recipe that counts its passes. A null in place of what
+    /// the running step wrote in an earlier pass is like one that a return set.
     pub fn set(&mut self, key: &str, value: Value) {
         log::debug!("RecipeContext::set: key={:?}", key);
         if self.is_own_pass(key) {
             return;
         }
         self.cleared.remove(key);
-        self.kept.remove(key);
+        if self.kept.remove(key) == Some(true) && value.is_null() {
+            self.cleared.insert(key.to_string());
+        }
         self.data.insert(key.to_string(), value);
     }
 

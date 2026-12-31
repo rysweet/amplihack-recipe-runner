@@ -813,7 +813,9 @@ Two rules follow for a name that more than one place sets:
 
 The returning step keeps its output and what its child exported, so the earlier steps
 can read why the run came back. These become `null` when the step is skipped or fails
-in a later pass.
+in a later pass. They also become `null` when its child fails and an agent recovers the
+step (`recovery_on_failure`): nothing is exported from the failed child, so `when` does
+not read the earlier decision again.
 
 When a child recipe starts in a later pass, two kinds of name give way to the default
 in the child's own `context`: a name that a return set to `null`, and a name that the

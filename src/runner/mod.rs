@@ -1959,6 +1959,9 @@ impl<A: Adapter> RecipeRunner<A> {
                                 || output.to_lowercase().contains("recovered")) =>
                     {
                         info!("Sub-recipe{label} recovered via agent");
+                        // The child did not end, so what the step wrote in an
+                        // earlier pass is no decision of this one.
+                        ctx.clear_earlier();
                         return Ok(output);
                     }
                     _ => {
@@ -1984,7 +1987,6 @@ impl<A: Adapter> RecipeRunner<A> {
             });
         }
 
-        ctx.settle_as(&parent);
         // Merge sub-recipe context back into parent. A child that counts its
         // own passes keeps their number to itself.
         let counts_passes = Returns::new(&sub_recipe).is_some();
@@ -1993,6 +1995,7 @@ impl<A: Adapter> RecipeRunner<A> {
                 ctx.set(k, v.clone());
             }
         }
+        ctx.settle_as(&parent);
 
         info!(
             "Sub-recipe{label} completed successfully (depth {})",

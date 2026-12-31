@@ -77,6 +77,14 @@ impl Host {
         std::fs::write(self.root.join(format!("work/{name}.yaml")), text).unwrap();
     }
 
+    /// The script that runs in place of every agent.
+    fn agent(&self, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.root.join("launcher");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(path, PermissionsExt::from_mode(0o755)).unwrap();
+    }
+
     /// While the flag exists, a step that tests for it meets a usage limit.
     fn flag(&self, name: &str, set: bool) {
         let path = self.root.join(name);
@@ -100,6 +108,8 @@ impl Host {
             .current_dir(self.root.join("work"))
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap())
+            // No test starts a real agent: without a script there is no program.
+            .env("AMPLIHACK_LAUNCHER_BINARY", self.root.join("launcher"))
             .env("HOME", &self.root)
             .env("TMPDIR", self.root.join("tmp"))
             .env("EVENTS", self.root.join("events"))
@@ -406,6 +416,65 @@ steps:
             "{child}"
         );
         assert_eq!(run.returns(), [json!(["check", "prepare", 2])], "{child}");
+    }
+}
+
+/// The child fails in the second pass and an agent recovers the step. What the
+/// step exported in the first pass is then no decision of the second.
+#[test]
+fn a_recovered_child_does_not_leave_its_earlier_decision() {
+    let host = Host::new();
+    host.agent("echo 'STATUS: COMPLETE'");
+    // The first child has a default for the name, the second has none.
+    for default in ["context: {next: none}", ""] {
+        host.recipe(
+            "check",
+            &format!(
+                r#"
+name: check
+{default}
+steps:
+  - {{id: try, command: 'test {{{{recipe_pass}}}} = 1'}}
+  - {{id: decide, command: echo again, output: next}}
+"#
+            ),
+        );
+        host.recipe(
+            "wrapper",
+            "name: wrapper\nsteps:\n  - {id: inner, recipe: check, recovery_on_failure: true}\n",
+        );
+        host.recipe(
+            "after",
+            r#"
+name: after
+context: {next: default}
+steps:
+  - {id: see, command: 'echo "after {{next}}" >> "$EVENTS"'}
+"#,
+        );
+        for child in ["check", "wrapper"] {
+            let run = host.json(&format!(
+                r#"
+name: parent
+recursion: {{max_total_steps: 20}}
+steps:
+  - {{id: start, command: 'echo "start [{{{{next}}}}]" >> "$EVENTS"'}}
+  - id: check
+    type: recipe
+    recipe: {child}
+    recovery_on_failure: true
+    return_to: {{step: start, when: "next == 'again'"}}
+  - {{id: end, command: 'echo "end [{{{{next}}}}]" >> "$EVENTS"'}}
+  - {{id: after, recipe: after}}
+"#
+            ));
+            assert_eq!(run.code, Some(0), "{child} {default}: {}", run.stderr);
+            assert_eq!(
+                host.events(),
+                ["start []", "start [again]", "end []", "after default"],
+                "{child} {default}"
+            );
+        }
     }
 }
 

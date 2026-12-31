@@ -288,7 +288,11 @@ impl<'a> Returns<'a> {
             names.extend(set.map(|(name, _)| name.clone()));
         }
         for name in names {
-            self.writers.insert(name, index);
+            if ctx.cleared().contains(&name) {
+                self.writers.remove(&name);
+            } else {
+                self.writers.insert(name, index);
+            }
         }
     }
 
