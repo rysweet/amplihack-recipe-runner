@@ -642,6 +642,133 @@ steps:
     assert_eq!(host.events(), ["check same"]);
 }
 
+/// What a child sets counts as its own, also when the recipe's `context` holds
+/// the same value. A value handed on in the step's `context` does not.
+#[test]
+fn an_export_equal_to_a_value_of_the_context_becomes_null_too() {
+    let host = Host::new();
+    host.recipe(
+        "find",
+        "name: find\nsteps:\n  - {id: f, command: echo same, output: topic}\n",
+    );
+    for initial in ["other", "same"] {
+        let run = host.json(&format!(
+            r#"
+name: parent
+context: {{topic: {initial}, task: given}}
+steps:
+  - {{id: look, command: 'echo "look [{{{{topic}}}}] [{{{{task}}}}]" >> "$EVENTS"'}}
+  - {{id: find, recipe: find, condition: recipe_pass == 1, context: {{task: "{{{{task}}}}"}}}}
+  - {{id: back, command: 'true', return_to: {{step: look, when: recipe_pass < 2}}}}
+"#
+        ));
+        assert_eq!(run.code, Some(0), "{initial}: {}", run.stderr);
+        assert_eq!(
+            host.events(),
+            [
+                format!("look [{initial}] [given]"),
+                "look [] [given]".to_string()
+            ],
+            "{initial}"
+        );
+    }
+}
+
+/// A child with a loop of its own hands the knowledge of an earlier decision on
+/// to the recipes that it starts.
+#[test]
+fn a_child_with_its_own_loop_passes_on_which_values_are_old() {
+    let host = Host::new();
+    host.recipe(
+        "check",
+        r#"
+name: check
+context: {check_next: ""}
+steps:
+  - {id: see, command: 'echo "check [{{check_next}}] {{round}}" >> "$EVENTS"'}
+  - {id: decide, condition: round == 'one', command: echo again, output: check_next}
+"#,
+    );
+    host.recipe(
+        "wrapper",
+        r#"
+name: wrapper
+steps:
+  - {id: first, command: 'true'}
+  - {id: loop, command: 'true', return_to: {step: first, when: recipe_pass < 2}}
+  - {id: inner, recipe: check}
+"#,
+    );
+    let run = host.json(
+        r#"
+name: parent
+recursion: {max_total_steps: 40}
+steps:
+  - {id: prepare, command: 'if [ {{recipe_pass}} = 1 ]; then echo one; else echo two; fi', output: round}
+  - {id: check, recipe: wrapper, return_to: {step: prepare, when: "check_next == 'again'"}}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(host.events(), ["check [] one", "check [] two"]);
+}
+
+/// A resume knows what an uninterrupted run knows of a name whose value is the
+/// one that the target first saw: who wrote it, or that a return set it to null.
+#[test]
+fn a_resume_knows_who_wrote_a_value_that_did_not_change() {
+    let limit = r#"{id: limit, command: 'if [ {{recipe_pass}} = 2 ] && [ -f "$FLAGS/limit" ]; then echo "You''ve hit your session limit" >&2; exit 1; fi'}"#;
+    let kept = format!(
+        r#"
+name: kept
+recovery: {{version: 1, persist: {{context: [topic], outputs: []}}}}
+steps:
+  - {{id: set, command: echo again, output: topic}}
+  - {limit}
+  - {{id: check, condition: recipe_pass == 1, command: echo again, output: topic, return_to: {{step: limit, when: recipe_pass < 2}}}}
+  - {{id: end, command: 'echo "end [{{{{topic}}}}]" >> "$EVENTS"'}}
+"#
+    );
+    let cleared = format!(
+        r#"
+name: cleared
+context: {{mode: null}}
+recovery: {{version: 1, persist: {{context: [mode], outputs: []}}}}
+steps:
+  - {limit}
+  - {{id: child, recipe: child}}
+  - {{id: back, command: 'true', return_to: {{step: limit, when: recipe_pass < 2}}}}
+"#
+    );
+    for (recipe, first, second) in [
+        (&kept, &[][..], &["end []"][..]),
+        (&cleared, &["child []"], &["child [fast]"]),
+    ] {
+        let host = Host::new();
+        host.recipe(
+            "child",
+            r#"
+name: child
+context: {mode: fast}
+steps:
+  - {id: see, command: 'echo "child [{{mode}}]" >> "$EVENTS"'}
+  - {id: change, command: echo slow, output: mode}
+"#,
+        );
+        let run = host.json(recipe);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(host.events(), [first, second].concat(), "uninterrupted");
+
+        host.flag("limit", true);
+        let run = host.attempt("a", recipe);
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert_eq!(host.events(), first);
+        host.flag("limit", false);
+        let run = host.attempt("b", recipe);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(host.events(), second, "resumed");
+    }
+}
+
 #[test]
 fn the_runner_owns_the_name_of_the_pass_only_in_a_recipe_with_the_field() {
     let host = Host::new();

@@ -107,6 +107,8 @@ pub(super) struct Returns<'a> {
     recipe: &'a Recipe,
     /// The step that last wrote each name.
     writers: HashMap<String, usize>,
+    /// The names that [`Self::starts`] marked for the running step.
+    marked: Vec<String>,
     /// The run has just gone back, so it does not come to the step anew.
     went_back: bool,
     /// The context in which the run came to each target. Kept only for a
@@ -127,6 +129,7 @@ impl<'a> Returns<'a> {
             .then(|| Self {
                 recipe,
                 writers: HashMap::new(),
+                marked: Vec::new(),
                 went_back: false,
                 arrivals: HashMap::new(),
                 stored: None,
@@ -222,25 +225,35 @@ impl<'a> Returns<'a> {
         }
         for (name, step) in &entry.written_by {
             if let Some(writer) = self.position(step) {
+                ctx.settle(name);
                 self.writers.insert(name.clone(), writer);
             }
         }
         ctx.begin_pass(entry.pass);
     }
 
-    /// The step at `index` starts. Mark what is written, so that a name which
-    /// the step sets to the same value is seen too. What the step itself wrote
-    /// in an earlier pass has been read by the steps before it, so a child
-    /// recipe need not start with it.
-    pub(super) fn starts(&self, index: usize, ctx: &mut RecipeContext) {
-        let written = self.writers.iter();
-        ctx.keep(written.map(|(name, writer)| (name.clone(), *writer == index)));
+    /// The step at `index` starts. Mark every name, so that one which the step
+    /// sets to the same value is seen too. What the step itself wrote in an
+    /// earlier pass has been read by the steps before it, so a child recipe need
+    /// not start with it. A mark of the recipe that started this one stays.
+    pub(super) fn starts(&mut self, index: usize, ctx: &mut RecipeContext) {
+        let names = ctx.data().keys();
+        self.marked = names
+            .filter(|name| *name != PASS_VARIABLE && !ctx.is_kept(name))
+            .cloned()
+            .collect();
+        let writers = &self.writers;
+        ctx.keep(
+            self.marked
+                .iter()
+                .map(|name| (name.clone(), writers.get(name) == Some(&index))),
+        );
     }
 
     /// Take the marks of [`Self::starts`] away, once the step is recorded.
-    pub(super) fn settle(&self, ctx: &mut RecipeContext) {
-        for name in self.writers.keys() {
-            ctx.settle(name);
+    pub(super) fn settle(&mut self, ctx: &mut RecipeContext) {
+        for name in self.marked.drain(..) {
+            ctx.settle(&name);
         }
     }
 
@@ -334,15 +347,19 @@ impl<'a> Returns<'a> {
             policy.is_some_and(|policy| policy.persist.context.contains(name))
         };
         for (name, value) in ctx.data() {
-            if name == PASS_VARIABLE || arrival.get(name) == Some(value) {
+            if name == PASS_VARIABLE {
                 continue;
             }
             let writer = self.writers.get(name);
-            if !value.is_null() && !may_save(name) {
+            // A null that a return set is not the null that was there before.
+            let same = arrival.get(name) == Some(value) && !ctx.cleared().contains(name);
+            if !same && !value.is_null() && !may_save(name) {
                 left_out.push((steps[*writer.unwrap_or(&from)].id.clone(), name.clone()));
                 continue;
             }
-            entry.changes.insert(name.clone(), value.clone());
+            if !same {
+                entry.changes.insert(name.clone(), value.clone());
+            }
             if let Some(writer) = writer {
                 entry
                     .written_by

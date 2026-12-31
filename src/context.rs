@@ -170,9 +170,9 @@ pub struct RecipeContext {
     counts_passes: bool,
     /// Names that a return set to null and that nothing has set since.
     cleared: BTreeSet<String>,
-    /// Names written before the running step started, and that nothing has set
-    /// since. The value is true when that step wrote the name itself, in an
-    /// earlier pass: a child recipe with a default for it starts with that.
+    /// Names that the running step found, and that nothing has set since. The
+    /// value is true when that step wrote the name itself, in an earlier pass: a
+    /// child recipe with a default for it starts with that.
     kept: BTreeMap<String, bool>,
 }
 
@@ -208,10 +208,15 @@ impl RecipeContext {
         self.kept = parent.kept.clone();
     }
 
-    /// A step starts after `names` were written: by that step in an earlier
-    /// pass when the flag is true, else by another step.
+    /// A step starts with `names`. The flag is true for a name that the step
+    /// wrote in an earlier pass.
     pub(crate) fn keep(&mut self, names: impl IntoIterator<Item = (String, bool)>) {
         self.kept.extend(names);
+    }
+
+    /// Whether nothing has set `name` since the running step found it.
+    pub(crate) fn is_kept(&self, name: &str) -> bool {
+        self.kept.contains_key(name)
     }
 
     /// `name` holds a value like any other from here on.
@@ -254,6 +259,9 @@ impl RecipeContext {
 
     /// Set `key` to null because the run went back before the step that set it.
     pub(crate) fn clear(&mut self, key: &str) {
+        if self.is_own_pass(key) {
+            return;
+        }
         self.set(key, Value::Null);
         self.cleared.insert(key.to_string());
     }

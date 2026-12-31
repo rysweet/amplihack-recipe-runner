@@ -873,7 +873,7 @@ impl<A: Adapter> RecipeRunner<A> {
                     continue;
                 }
 
-                if let Some(returns) = &returns {
+                if let Some(returns) = &mut returns {
                     returns.starts(step_idx, &mut ctx);
                 }
                 let before = ctx.clone();
@@ -983,7 +983,7 @@ impl<A: Adapter> RecipeRunner<A> {
                     break;
                 }
 
-                if let Some(returns) = &returns {
+                if let Some(returns) = &mut returns {
                     returns.settle(&mut ctx);
                 }
 

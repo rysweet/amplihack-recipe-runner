@@ -176,7 +176,7 @@ pub struct StoredReturn {
     /// What the return left different from the context in which the run first
     /// came to the step.
     pub changes: BTreeMap<String, Value>,
-    /// The step that wrote each value among the changes.
+    /// The step that last wrote each name, also one whose value is unchanged.
     pub written_by: BTreeMap<String, String>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]

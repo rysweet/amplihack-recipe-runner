@@ -98,8 +98,8 @@ of everything beneath those steps, in one publication. They run again whatever t
 `replay` says. The step that returns leaves no record of that pass.
 
 The same publication stores the return, for a recipe with a version 1 policy: the
-target, the number of the pass that begins, and what the return left different in the
-context. A resumed run restores the steps before the target as they ran. When it
+target, the number of the pass that begins, what the return left different in the
+context, and which step last wrote each name. A resumed run restores the steps before the target as they ran. When it
 comes to the target it applies the stored changes and the number, and then restores
 what the interrupted pass had finished. When a recipe returns to different steps, one
 return is kept for each target that no later return went back past.
