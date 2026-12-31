@@ -588,6 +588,8 @@ fn cli(dir: &Path, input: &str, mode: &str) -> (i32, String, String) {
         .env("TEMP", &tmp)
         .env("PATH", "/usr/bin:/bin")
         .env("RUST_TEST_THREADS", "2")
+        // A newer release must not add its coloured notice to stderr.
+        .env("RECIPE_RUNNER_NO_UPDATE_CHECK", "1")
         .output()
         .expect("the compiled CLI must execute");
     (
