@@ -97,18 +97,22 @@ pub fn write_audit_entry(file: &Option<std::fs::File>, result: &StepResult) -> b
             "output_len": result.output.len(),
         });
         // This line is built by hand, so `StepResult`'s serde does not reach
-        // it: the three launch fields (#219) are added here explicitly, and
+        // it: the launch fields are added here explicitly, and
         // only when the step declared them. Writing `null` for an absent one
-        // would append three keys to every audit line in every repository.
+        // would append those keys to every audit line in every repository.
         if let Some(object) = entry.as_object_mut() {
             for (key, value) in [
                 ("context_mode", result.context_mode.as_deref()),
                 ("model", result.model.as_deref()),
                 ("effort", result.effort.as_deref()),
+                ("agent_binary", result.agent_binary.as_deref()),
             ] {
                 if let Some(value) = value {
                     object.insert(key.to_string(), serde_json::Value::from(value));
                 }
+            }
+            if !result.turns.is_empty() {
+                object.insert("turns".to_string(), serde_json::json!(result.turns));
             }
         }
         if let Err(e) = writeln!(f, "{}", entry) {

@@ -70,6 +70,18 @@ impl Host {
         Self { _tmp: tmp, root }
     }
 
+    /// Another recipe, which a recipe step can name.
+    fn child(self, name: &str, recipe: &str) -> Self {
+        std::fs::write(self.root.join(format!("work/{name}.yaml")), recipe).unwrap();
+        self
+    }
+
+    /// Calls for `who` answer with `text`.
+    fn answers(self, who: &str, text: &str) -> Self {
+        std::fs::write(self.root.join(format!("answer-{who}")), text).unwrap();
+        self
+    }
+
     /// Calls for `who` (a program, or `<program>-<model>`) fail with `text`.
     fn fails(self, who: &str, text: &str) -> Self {
         std::fs::write(self.root.join(format!("fail-{who}")), text).unwrap();
@@ -368,5 +380,297 @@ fn a_recipe_without_the_fields_gives_the_same_arguments_and_environment() {
         .collect();
         assert_eq!(env, expected);
         assert_eq!(run.code, Some(0));
+    }
+}
+
+#[test]
+fn a_program_and_the_whole_list_come_from_the_context() {
+    let recipe = r#"
+name: r
+context: {reviewer: "", others: ""}
+steps:
+  - id: review
+    type: agent
+    prompt: hi
+    agent_binary: "{{reviewer}}"
+    stand_ins: "{{others}}"
+"#;
+    let host = Host::new().fails("copilot", USAGE_LIMIT);
+    let run = host.run(
+        recipe,
+        &[
+            "--set",
+            "reviewer= copilot ",
+            "--set",
+            r#"others=[{"agent_binary": "codex", "model": "{{reviewer}}"}]"#,
+        ],
+        &[],
+    );
+    // Text that came from the context is not rendered again.
+    assert_eq!(host.programs(), ["copilot", "codex"], "{}", run.result);
+    assert!(host.argv(2).contains(&"{{reviewer}}".to_owned()));
+
+    // Both empty: the program of the run, and no stand-in.
+    let host = Host::new().fails("claude", USAGE_LIMIT);
+    let run = host.run(recipe, &[], &[]);
+    assert!(!run.succeeded());
+    assert_eq!(host.programs(), ["claude"]);
+    assert!(!host.env(1).contains_key(WAIT));
+}
+
+#[test]
+fn a_list_that_is_not_right_fails_the_step_before_any_launch() {
+    for list in [
+        "codex",
+        "{agent_binary: codex}",
+        "[codex]",
+        "[{program: codex}]",
+        "[{model: 5}]",
+        "[{model: \"--flag\"}]",
+        "'[{\"agent_binary\": \"gpt\"}]'",
+    ] {
+        let host = Host::new();
+        let recipe = format!(
+            "name: r\nsteps:\n  - {{id: review, type: agent, prompt: hi, stand_ins: {list}}}\n"
+        );
+        let run = host.run(&recipe, &[], &[]);
+        assert!(!run.succeeded(), "{list}");
+        assert_eq!(host.calls(), 0, "{list}");
+        let error = run.step("review")["error"].as_str().unwrap();
+        assert!(error.contains("review"), "{error}");
+    }
+}
+
+#[test]
+fn stand_ins_belong_to_agent_steps() {
+    let host = Host::new();
+    let run = host.run(
+        "name: r\nsteps:\n  - {id: build, command: 'true', stand_ins: []}\n",
+        &[],
+        &[],
+    );
+    assert_ne!(run.code, Some(0));
+    assert!(run.result.is_null());
+    assert!(run.stderr.contains("build"), "{}", run.stderr);
+}
+
+#[test]
+fn only_the_last_entry_waits_and_the_last_failure_ends_the_step() {
+    let mut host = Host::new();
+    for program in ["claude", "gemini", "copilot"] {
+        host = host.fails(program, USAGE_LIMIT);
+    }
+    let run = host.run(
+        r#"
+name: r
+steps:
+  - id: review
+    type: agent
+    prompt: hi
+    model: first-model
+    effort: high
+    env: {AMPLIHACK_USAGE_LIMIT_WAIT: "60"}
+    stand_ins: [{agent_binary: gemini, model: null}, {agent_binary: copilot, model: second-model, effort: low}]
+"#,
+        &[],
+        &[],
+    );
+    assert!(!run.succeeded());
+    assert_eq!(host.programs(), ["claude", "gemini", "copilot"]);
+    assert_eq!(host.env(1)[WAIT], "0");
+    assert_eq!(host.env(2)[WAIT], "0");
+    assert_eq!(host.env(3)[WAIT], "60");
+    // A key left out takes the value of the step.
+    assert!(host.argv(2).contains(&"first-model".to_owned()));
+    let record = run.step("review");
+    assert_eq!(record["agent_binary"], "copilot");
+    assert_eq!(record["model"], "second-model");
+    assert_eq!(record["turns"][1]["effort"], "high");
+    assert_eq!(record["turns"][2]["effort"], "low");
+    assert_eq!(record["turns"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn a_rate_limit_that_outlasts_the_retries_gives_the_step_to_the_next_entry() {
+    for program in ["claude", "codex"] {
+        let host = Host::new().fails(program, "429 Too Many Requests");
+        let run = host.run(
+            "name: r\nsteps:\n  - {id: review, type: agent, prompt: hi, stand_ins: [{agent_binary: copilot}]}\n",
+            &["--agent-binary", program],
+            &[],
+        );
+        assert!(run.succeeded(), "{}", run.result);
+        assert_eq!(host.programs(), [program, "copilot"]);
+        assert_eq!(run.step("review")["turns"][1]["reason"], "rate_limit");
+    }
+}
+
+#[test]
+fn a_successful_answer_that_mentions_a_limit_is_an_answer() {
+    let host = Host::new().answers("claude", USAGE_LIMIT);
+    let run = host.run(
+        "name: r\nsteps:\n  - {id: review, type: agent, prompt: hi, stand_ins: [{agent_binary: codex}]}\n",
+        &[],
+        &[],
+    );
+    assert!(run.succeeded(), "{}", run.result);
+    assert_eq!(host.programs(), ["claude"]);
+    assert_eq!(run.step("review")["output"], USAGE_LIMIT);
+}
+
+#[test]
+fn a_later_step_can_read_which_entry_answered() {
+    let host = Host::new().fails("claude", USAGE_LIMIT);
+    let run = host.run(
+        r#"
+name: r
+steps:
+  - {id: review, type: agent, prompt: hi, output: verdict, stand_ins: [{agent_binary: codex}]}
+  - {id: a, type: agent, prompt: hi, output: one, parallel_group: g, stand_ins: [{agent_binary: copilot}]}
+  - {id: b, type: agent, prompt: hi, output: two, parallel_group: g, agent_binary: gemini}
+  - id: read
+    condition: "verdict_answered_by['agent_binary'] == 'codex'"
+    command: 'printf "%s" {{verdict_answered_by}}'
+"#,
+        &[],
+        &[],
+    );
+    assert!(run.succeeded(), "{}", run.result);
+    let context = &run.result["context"];
+    assert_eq!(
+        context["verdict_answered_by"],
+        json!({"entry": 1, "agent_binary": "codex", "model": null, "effort": null})
+    );
+    assert_eq!(context["one_answered_by"]["agent_binary"], "copilot");
+    assert!(context.get("two_answered_by").is_none());
+    let read: Value = serde_json::from_str(run.step("read")["output"].as_str().unwrap()).unwrap();
+    assert_eq!(read, context["verdict_answered_by"]);
+}
+
+#[test]
+fn a_repair_starts_with_the_entry_that_answered() {
+    let recipe = r#"
+name: r
+steps:
+  - id: review
+    type: agent
+    prompt: hi
+    parse_json: true
+    output: verdict
+    stand_ins: [{agent_binary: copilot}, {agent_binary: gemini}]
+"#;
+    let host = Host::new()
+        .fails("claude", USAGE_LIMIT)
+        .answers("copilot", "not JSON");
+    let run = host.run(recipe, &[], &[]);
+    assert_eq!(host.programs(), ["claude", "copilot", "copilot"]);
+    let record = run.step("review");
+    assert_eq!(record["status"], "degraded");
+    assert_eq!(record["output"], "not JSON");
+    assert_eq!(record["agent_binary"], "copilot");
+    assert_eq!(run.result["context"]["verdict_answered_by"]["entry"], 1);
+    assert!(record["turns"][2].get("reason").is_none());
+}
+
+#[test]
+fn a_recipe_step_chooses_the_program_of_its_child_run() {
+    let host = Host::new()
+        .child(
+            "child",
+            r#"
+name: child
+hooks: {pre_step: 'printf "%s" "$AMPLIHACK_AGENT_BINARY" > hook-saw'}
+steps:
+  - {id: plain, type: agent, prompt: hi}
+  - {id: named, type: agent, prompt: hi, agent_binary: gemini}
+  - {id: script, command: 'printf "%s" "$AMPLIHACK_AGENT_BINARY"', output: script_saw}
+  - {id: deeper, type: recipe, recipe: grandchild}
+"#,
+        )
+        .child(
+            "grandchild",
+            "name: grandchild\nsteps:\n  - {id: deep, type: agent, prompt: hi}\n",
+        );
+    let run = host.run(
+        r#"
+name: r
+steps:
+  - {id: nested, type: recipe, recipe: child, agent_binary: codex}
+  - {id: after, type: agent, prompt: hi}
+  - {id: script_after, command: 'printf "%s" "$AMPLIHACK_AGENT_BINARY"'}
+"#,
+        &["-R", "."],
+        &[],
+    );
+    assert!(run.succeeded(), "{}", run.result);
+    assert_eq!(host.programs(), ["codex", "gemini", "codex", "claude"]);
+    assert_eq!(run.step("nested")["agent_binary"], "codex");
+    assert_eq!(run.result["context"]["script_saw"], "codex");
+    let hook = std::fs::read_to_string(host.root.join("work/hook-saw")).unwrap();
+    assert_eq!(hook, "codex");
+    // The parent's own steps see the program of the run.
+    assert_eq!(run.step("script_after")["output"], "claude");
+}
+
+#[test]
+fn a_recovered_run_repeats_a_step_only_when_its_program_changed() {
+    use recipe_runner_rs::recovery::{admission::Admission, private_fs::Directory};
+
+    let recipe = |field: &str| {
+        format!(
+            r#"
+name: r
+recovery: {{version: 1, persist: {{context: [verdict, nested], outputs: [review, nested, plain]}}}}
+steps:
+  - {{id: review, type: agent, prompt: hi, output: verdict, auto_stage: false, recovery: {{replay: reuse}}, {field}}}
+  - {{id: last, type: agent, prompt: hi, model: limited}}
+"#
+        )
+    };
+    let nested = |field: &str| {
+        format!(
+            r#"
+name: r
+recovery: {{version: 1, persist: {{context: [], outputs: [nested]}}}}
+steps:
+  - {{id: nested, type: recipe, recipe: child, auto_stage: false, recovery: {{replay: reuse}}, {field}}}
+  - {{id: last, type: agent, prompt: hi, model: limited}}
+"#
+        )
+    };
+    let codex = "agent_binary: codex";
+    let copilot = "agent_binary: copilot";
+    for (first, second, repeated) in [
+        (recipe(codex), recipe(codex), None),
+        (recipe(codex), recipe(copilot), Some("copilot")),
+        (nested(codex), nested(codex), None),
+        (nested(codex), nested(copilot), Some("copilot")),
+    ] {
+        let host = Host::new()
+            .child(
+                "child",
+                "name: child\nrecovery: {version: 1, persist: {context: [], outputs: [plain]}}\nsteps:\n  - {id: plain, type: agent, prompt: hi, auto_stage: false, recovery: {replay: reuse}}\n",
+            )
+            .fails("claude-limited", USAGE_LIMIT);
+        let state = host.root.join("state");
+        Directory::open(&state, true).unwrap();
+        for (id, recipe) in [("a", &first), ("b", &second)] {
+            let dir = state.join("runs").join(id);
+            Directory::open(&dir, true).unwrap();
+            let admission =
+                Admission::begin(&state, &dir, Some("one"), false, "settings".into()).unwrap();
+            let descriptor = admission.descriptor_path().display().to_string();
+            host.run(
+                recipe,
+                &["-R", ".", "--recovery-descriptor", &descriptor],
+                &[],
+            );
+        }
+        let expected: Vec<&str> = ["codex", "claude"]
+            .into_iter()
+            .chain(repeated)
+            .chain(["claude"])
+            .collect();
+        assert_eq!(host.programs(), expected, "{second}");
     }
 }

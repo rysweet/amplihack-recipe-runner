@@ -55,6 +55,8 @@ const KNOWN_STEP_FIELDS: &[&str] = &[
     "context_mode",
     "effort",
     "env",
+    "agent_binary",
+    "stand_ins",
 ];
 
 /// Step fields that were honoured by earlier executors and are now ignored,
@@ -474,6 +476,10 @@ impl Default for RecipeParser {
 /// [`crate::models::check_launch_value`], shared with the runner, so a literal
 /// this pass accepts is one the run accepts.
 ///
+/// `stand_ins` is an error on a step that is not an agent step. Its content and
+/// `agent_binary` are checked when the step is reached, so that
+/// `continue_on_error` and a skipped step behave as for any failed launch.
+///
 /// Every pair in a step's `env` map is checked by
 /// [`crate::models::check_step_env`]; a recipe that sets a name outside the
 /// `AMPLIHACK_` prefix is not loaded, and the error gives the step and the
@@ -496,6 +502,13 @@ fn validate_step_launch_fields(recipe: &Recipe) -> Result<(), ParseError> {
                     crate::models::diagnostic_identifier(&step.id)
                 )));
             }
+        }
+
+        if step.stand_ins.is_some() && step.effective_type() != StepType::Agent {
+            return Err(ParseError::Invalid(format!(
+                "Step '{}': stand_ins is only valid on an agent step",
+                crate::models::diagnostic_identifier(&step.id)
+            )));
         }
 
         // Checked on every step, not only agent steps: the rule is about what
@@ -1344,6 +1357,8 @@ steps:
         // Exhaustive literal: adding a Step field without updating this test
         // (and KNOWN_STEP_FIELDS) is a compile error, not a false warning.
         let step = Step {
+            agent_binary: Some("codex".into()),
+            stand_ins: Some(serde_json::json!([{"model": "m"}])),
             recovery: None,
             id: "x".into(),
             step_type: Some(StepType::Bash),

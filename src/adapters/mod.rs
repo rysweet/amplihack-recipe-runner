@@ -9,9 +9,48 @@ mod test_log;
 pub(crate) use codex_exec::{CleanupFailure, Interruption};
 
 use crate::adapters::env_spill::{MAX_ARG_STRLEN, env_pair_bytes};
-use crate::models::StepContextMode;
+use crate::models::{LimitReason, StepContextMode};
 use std::collections::HashMap;
 use std::fmt;
+
+/// The launcher's wait for a spent allowance, in seconds. `0` makes the limit
+/// come back as a failure, so that the next stand-in can take the step.
+pub const USAGE_LIMIT_WAIT_ENV: &str = "AMPLIHACK_USAGE_LIMIT_WAIT";
+
+/// A rate limit that outlasted the short retries.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct PersistentRateLimit(pub String);
+
+/// Whether a failure text holds a client's report of a spent allowance.
+pub(crate) fn mentions_usage_limit(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "you've hit your session limit",
+        "you've hit your limit",
+        "you've reached your usage limit",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
+/// The limit that ended a failed agent turn, if one did.
+///
+/// An interruption or a failed cleanup is never a limit, whatever its text.
+pub(crate) fn limit_reason(error: &anyhow::Error) -> Option<LimitReason> {
+    if error.downcast_ref::<Interruption>().is_some()
+        || error.downcast_ref::<CleanupFailure>().is_some()
+    {
+        None
+    } else if mentions_usage_limit(&format!("{error:#}")) {
+        Some(LimitReason::UsageLimit)
+    } else if error.downcast_ref::<PersistentRateLimit>().is_some() || codex_exec::retryable(error)
+    {
+        Some(LimitReason::RateLimit)
+    } else {
+        None
+    }
+}
 
 /// Names the step that an agent launch is acting for.
 ///
@@ -97,8 +136,13 @@ pub struct AgentLaunch {
     ///
     /// An adapter adds each pair to the agent child's environment after any
     /// allow-list filter. The parser has already checked every pair with
-    /// [`crate::models::check_step_env`]; empty for a step without `env`.
+    /// [`crate::models::check_step_env`]; empty for a step without `env`. On a
+    /// turn that a stand-in can follow, the runner also sets
+    /// [`USAGE_LIMIT_WAIT_ENV`] to `0` here.
     pub env: HashMap<String, String>,
+    /// The program for this launch, when the step names or inherits one.
+    /// Absent means the adapter's own program.
+    pub agent_binary: Option<String>,
 }
 
 impl AgentLaunch {
@@ -193,6 +237,7 @@ impl fmt::Debug for AgentLaunch {
             .field("context_mode", &self.context_mode)
             .field("timeout", &self.timeout)
             .field("env_len", &self.env.len())
+            .field("agent_binary", &self.agent_binary)
             .finish()
     }
 }
@@ -237,6 +282,11 @@ pub trait Adapter: Sync {
     /// behaving exactly as it did — it simply sets no contract variables.
     fn execute_agent_launch(&self, launch: &AgentLaunch) -> Result<String, anyhow::Error> {
         log::debug!("Adapter::execute_agent_launch: forwarding {launch:?}");
+        anyhow::ensure!(
+            launch.agent_binary.is_none(),
+            "adapter '{}' cannot choose the program of a step",
+            self.name()
+        );
         self.execute_agent_step(
             &launch.prompt,
             launch.agent_name.as_deref(),
@@ -267,6 +317,12 @@ pub trait Adapter: Sync {
 
     /// Return the adapter name.
     fn name(&self) -> &str;
+
+    /// The program that runs an agent step which names none, for the step's
+    /// record. An adapter that starts no program keeps the default.
+    fn agent_binary(&self) -> Option<&str> {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -288,6 +344,7 @@ mod tests {
             step_id: "step".to_string(),
             timeout: None,
             env: HashMap::new(),
+            agent_binary: None,
         }
     }
 
