@@ -160,6 +160,36 @@ impl<'a> Returns<'a> {
         self.recipe.steps.iter().position(|step| step.id == id)
     }
 
+    /// What a checkpoint says of the names: the step that wrote each, or none
+    /// when a return set it to null.
+    pub(super) fn written_by(&self, ctx: &RecipeContext) -> BTreeMap<String, Option<String>> {
+        let cleared = ctx.cleared().iter().map(|name| (name.clone(), None));
+        let written = self.writers.iter().map(|(name, writer)| {
+            let step = self.recipe.steps[*writer].id.clone();
+            (name.clone(), Some(step))
+        });
+        cleared.chain(written).collect()
+    }
+
+    /// Take over what a checkpoint says of the names.
+    pub(super) fn resume(
+        &mut self,
+        written_by: &BTreeMap<String, Option<String>>,
+        ctx: &mut RecipeContext,
+    ) {
+        for (name, step) in written_by {
+            match step {
+                Some(step) => {
+                    if let Some(writer) = self.position(step) {
+                        self.writers.insert(name.clone(), writer);
+                    }
+                }
+                None if ctx.data().get(name) == Some(&Value::Null) => ctx.clear(name),
+                None => {}
+            }
+        }
+    }
+
     /// The run comes to the step at `index`.
     pub(super) fn arrive(&mut self, index: usize, ctx: &mut RecipeContext) {
         let Some(stored) = &self.stored else {

@@ -799,6 +799,16 @@ At a return the outputs of every step from the target up to the returning step b
 `null`, with the names that a child recipe added or changed. A step that its condition
 skips in the new pass therefore has no output of the earlier one.
 
+Two rules follow for a name that more than one place sets:
+
+- A name whose value was last written by a step before the target keeps that value,
+  also when a step that runs again declares it as its `output`. The earlier step does
+  not run again.
+- A value from the recipe's `context` or from the caller becomes `null` when a step
+  from the target to the one before the returning step declares the name as its
+  `output`, even if that step was skipped. To keep such a value, give it a name that
+  no step in the loop declares.
+
 The returning step keeps its output and what its child exported, so the earlier steps
 can read why the run came back. These become `null` when the step is skipped or fails
 in a later pass.

@@ -4,7 +4,7 @@ use log::trace;
 /// Defines the core data structures: steps, recipes, results, and error types.
 ///
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::time::Duration;
 
@@ -731,6 +731,11 @@ pub struct RecipeCheckpoint {
     pub completed_steps: Vec<String>,
     pub context: HashMap<String, serde_json::Value>,
     pub timestamp: String,
+    /// In a recipe with `return_to`: the step that wrote each name, so that a
+    /// return after a resume knows what to set to null. No step stands for a
+    /// name that a return set to null.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub written_by: BTreeMap<String, Option<String>>,
 }
 
 impl RecipeCheckpoint {

@@ -29,7 +29,7 @@ use crate::parser::{RecipeParser, resolve_extends};
 use log::{error, info, warn};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -298,6 +298,8 @@ pub struct RecipeRunner<A: Adapter> {
     resume_completed: Vec<String>,
     /// The pass in which the prior run saved its checkpoint.
     resume_pass: Option<u64>,
+    /// Which step wrote each name before the prior run saved its checkpoint.
+    resume_written_by: BTreeMap<String, Option<String>>,
     /// Whether to save checkpoints after each step.
     save_checkpoints: bool,
     #[cfg(unix)]
@@ -336,6 +338,7 @@ impl<A: Adapter> RecipeRunner<A> {
             listener: Box::new(NullListener),
             resume_completed: Vec::new(),
             resume_pass: None,
+            resume_written_by: BTreeMap::new(),
             save_checkpoints: false,
             #[cfg(unix)]
             recovery: None,
@@ -471,6 +474,7 @@ impl<A: Adapter> RecipeRunner<A> {
             .context
             .get(PASS_VARIABLE)
             .and_then(Value::as_u64);
+        self.resume_written_by = checkpoint.written_by.clone();
         self
     }
 
@@ -628,9 +632,13 @@ impl<A: Adapter> RecipeRunner<A> {
             ctx.inherit_passes(parent);
         }
         let mut returns = Returns::new(recipe);
-        if returns.is_some() {
-            let resumed = self.resume_pass.filter(|_| self.depth.get() == 0);
-            ctx.begin_pass(resumed.unwrap_or(1));
+        if let Some(returns) = &mut returns {
+            // A checkpoint is of the top recipe.
+            let top = self.depth.get() == 0;
+            ctx.begin_pass(self.resume_pass.filter(|_| top).unwrap_or(1));
+            if top {
+                returns.resume(&self.resume_written_by, &mut ctx);
+            }
         }
         #[cfg(unix)]
         if let Some(returns) = &mut returns
@@ -976,7 +984,7 @@ impl<A: Adapter> RecipeRunner<A> {
                     let mut completed = standing.clone();
                     completed.extend(completed_ids(&step_results[since_return..]));
                     completed.push(step.id.clone());
-                    save_checkpoint(recipe, completed, &ctx);
+                    save_checkpoint(recipe, completed, &ctx, returns.as_ref());
                 }
 
                 if self.terminal.is_terminal() || audit_failed || (failed && !step.is_nonfatal()) {
@@ -1029,7 +1037,7 @@ impl<A: Adapter> RecipeRunner<A> {
                 standing.retain(|id| !again.contains(id));
                 since_return = step_results.len();
                 if self.save_checkpoints {
-                    save_checkpoint(recipe, standing.clone(), &ctx);
+                    save_checkpoint(recipe, standing.clone(), &ctx, Some(&*returns));
                 }
                 let pass = ctx.pass().unwrap_or(1);
                 info!(
@@ -2668,12 +2676,18 @@ fn completed_ids(results: &[StepResult]) -> impl Iterator<Item = String> + '_ {
         .map(|r| r.step_id.clone())
 }
 
-fn save_checkpoint(recipe: &Recipe, completed_steps: Vec<String>, ctx: &RecipeContext) {
+fn save_checkpoint(
+    recipe: &Recipe,
+    completed_steps: Vec<String>,
+    ctx: &RecipeContext,
+    returns: Option<&Returns>,
+) {
     let checkpoint = crate::models::RecipeCheckpoint {
         recipe_name: recipe.name.clone(),
         completed_steps,
         context: ctx.data().clone(),
         timestamp: chrono_now(),
+        written_by: returns.map(|r| r.written_by(ctx)).unwrap_or_default(),
     };
     if let Err(e) = checkpoint.save(&recipe.name) {
         warn!("Failed to save checkpoint: {}", e);

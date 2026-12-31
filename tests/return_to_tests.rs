@@ -282,6 +282,28 @@ steps:
 }
 
 #[test]
+fn a_return_keeps_a_value_from_before_the_target_but_not_a_default() {
+    let host = Host::new();
+    let run = host.json(
+        r#"
+name: shared-names
+context: {default: given}
+steps:
+  - {id: early, command: echo early, output: shared}
+  - {id: start, command: 'echo "[{{shared}}] [{{default}}]" >> "$EVENTS"'}
+  - {id: again, condition: recipe_pass == 3, command: echo late, output: shared}
+  - {id: never, condition: recipe_pass > 9, command: echo never, output: default}
+  - {id: back, command: 'true', return_to: {step: start, when: recipe_pass < 4}}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        ["[early] [given]", "[early] []", "[early] []", "[] []"]
+    );
+}
+
+#[test]
 fn a_kept_output_becomes_null_when_its_step_is_skipped_or_fails_later() {
     for ending in ["condition: recipe_pass == 1", "continue_on_error: true"] {
         let host = Host::new();
@@ -965,4 +987,68 @@ steps:
     let _ = std::fs::remove_file(&path);
     assert!(second.success);
     assert_eq!(host.events(), ["b 2", "c 2"]);
+}
+
+/// A resume from a checkpoint skips steps of an earlier pass. A return after it
+/// still knows what they wrote, so the run goes on as one without an interruption.
+#[test]
+fn a_return_after_a_checkpoint_clears_what_a_child_exported_before_it() {
+    // Interrupted in the first pass, and after a return.
+    for (stops_in, before) in [
+        (1, vec!["1 fresh-1 used"]),
+        (2, vec!["1 fresh-1 used", "2  "]),
+    ] {
+        let host = Host::new();
+        let name = format!("return-{}", uuid::Uuid::new_v4());
+        host.recipe(
+            "child",
+            r#"
+name: child
+context: {mode: fresh}
+steps:
+  - {id: s, command: 'echo "{{mode}}-{{recipe_pass}}"', output: exported}
+  - {id: t, command: 'echo used', output: mode}
+"#,
+        );
+        let recipe = RecipeParser::new()
+            .parse(&format!(
+                r#"
+name: {name}
+steps:
+  - {{id: a, type: recipe, recipe: child, condition: recipe_pass != 2}}
+  - {{id: b, command: 'echo "{{{{recipe_pass}}}} {{{{exported}}}} {{{{mode}}}}" >> {events}; test "{{{{recipe_pass}}}}" != {stops_in} -o -f {flag}'}}
+  - {{id: c, command: 'true', return_to: {{step: a, when: recipe_pass < 3}}}}
+"#,
+                events = host.root.join("events").display(),
+                flag = host.root.join("go").display(),
+            ))
+            .unwrap();
+        let runner = || {
+            RecipeRunner::new(CLISubprocessAdapter::new())
+                .with_working_dir(host.root.to_str().unwrap())
+                .with_recipe_search_dirs(vec![host.root.join("work")])
+                .with_checkpoints(true)
+        };
+        let path = std::env::temp_dir().join(format!(
+            "amplihack-checkpoint-{name}-{}.json",
+            std::process::id()
+        ));
+        let first = runner().execute(&recipe, None);
+        let checkpoint = RecipeCheckpoint::load(&path);
+        let _ = std::fs::remove_file(&path);
+        let checkpoint = checkpoint.unwrap();
+        assert!(!first.success);
+        assert_eq!(host.events(), before);
+        assert_eq!(checkpoint.completed_steps, ["a"]);
+
+        host.flag("go", true);
+        let second = runner()
+            .with_resume_from(&checkpoint)
+            .execute(&recipe, Some(checkpoint.context.clone()));
+        let _ = std::fs::remove_file(&path);
+        assert!(second.success);
+        let mut after = vec![*before.last().unwrap()];
+        after.extend(["2  ", "3 fresh-3 used"].iter().skip(stops_in - 1));
+        assert_eq!(host.events(), after);
+    }
 }
