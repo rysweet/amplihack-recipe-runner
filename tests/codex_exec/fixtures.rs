@@ -61,10 +61,10 @@ if mode == 'flood':
 if mode == 'cleanup_failure':
     final.parent.rmdir()
     final.parent.write_text('injected resource obstruction')
-    print('rate limit SECRET', file=sys.stderr)
+    print('TRANSCRIPT_LINE\nERROR: rate limit SECRET', file=sys.stderr)
     sys.exit(7)
 if mode == 'retry' and len((root/'attempts.jsonl').read_text().splitlines()) == 1:
-    print('rate limit', file=sys.stderr); sys.exit(1)
+    print('TRANSCRIPT_LINE\nERROR: rate limit', file=sys.stderr); sys.exit(1)
 if final:
     if mode in ('missing', 'writer'): pass
     elif mode == 'directory': final.mkdir()

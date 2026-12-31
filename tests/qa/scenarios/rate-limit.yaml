@@ -1,0 +1,24 @@
+name: What counts as a rate limit for a Codex step
+description: Run the candidate CLI with a small stand-in codex and count its starts. Another error and a usage limit start the step once, whatever the transcript holds, and a closing rate limit starts it six times (requires bash and mktemp).
+version: "1.0.0"
+config:
+  timeout: 60000
+  retries: 0
+  parallel: false
+environment:
+  requires: [RECIPE_RUNNER_QA_BINARY]
+agents:
+  - name: cli-agent
+    type: cli
+    config:
+      defaultTimeout: 60000
+steps:
+  - name: Candidate rate-limit reading
+    agent: cli-agent
+    action: execute_command
+    target: bash tests/qa/rate-limit.sh
+    timeout: 60000
+assertions: []
+metadata:
+  tags: [recipe-runner, codex, rate-limit]
+  priority: high

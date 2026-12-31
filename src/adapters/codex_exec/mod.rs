@@ -26,7 +26,8 @@ pub(super) use cancellation::{Cancellation, check_cancellation};
 pub(super) use diagnostics::ExitFailure;
 #[cfg(unix)]
 use diagnostics::{
-    DiagnosticReader, classify_failure, drain_diagnostics, join_readers, trusted_directory_failure,
+    DiagnosticReader, classify_failure, drain_diagnostics, ended_at_rate_limit, join_readers,
+    trusted_directory_failure,
 };
 #[cfg(unix)]
 use final_output::read_final_output;
@@ -103,10 +104,7 @@ fn execute_with_readers(
             if status.success() {
                 Ok(())
             } else {
-                // A known local trust rejection is terminal even if other
-                // diagnostic lines happen to contain a rate-limit marker.
-                let rate_limited =
-                    trust_failure.is_none() && super::cli_subprocess::is_rate_limit(&diagnostic);
+                let rate_limited = ended_at_rate_limit(status, &diagnostic);
                 Err(ExitFailure {
                     status,
                     rate_limited,

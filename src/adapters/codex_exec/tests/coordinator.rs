@@ -7,7 +7,10 @@ use super::super::{
 fn delayed_stderr_reader_preserves_terminal_rate_limit() {
     let resources = tempfile::tempdir().unwrap();
     let mut command = Command::new("/bin/sh");
-    command.args(["-c", "cat >/dev/null; echo 'rate limit' >&2; exit 1"]);
+    command.args([
+        "-c",
+        "cat >/dev/null; printf 'transcript\\nERROR: rate limit\\n' >&2; exit 1",
+    ]);
     let error = execute_with_readers(
         command,
         resources.path(),
@@ -141,7 +144,7 @@ fn nonzero_exit_and_reader_failure_preserve_status_and_safe_category() {
     let mut command = Command::new("/bin/sh");
     command.args([
         "-c",
-        "cat >/dev/null; echo false-success > final-message; echo 'rate limit SECRET' >&2; exit 7",
+        "cat >/dev/null; echo false-success > final-message; printf 'transcript\\nERROR: rate limit SECRET\\n' >&2; exit 7",
     ]);
     let error = execute_with_readers(
         command,

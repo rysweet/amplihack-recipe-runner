@@ -1,4 +1,56 @@
-use super::super::diagnostics::{classify_failure, drain_diagnostics};
+use super::super::diagnostics::{classify_failure, drain_diagnostics, ended_at_rate_limit};
+use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+
+/// Whether a run that exited with status 1 ended at a rate limit.
+fn limited(stderr: &str) -> bool {
+    ended_at_rate_limit(ExitStatus::from_raw(1 << 8), stderr)
+}
+
+#[test]
+fn only_the_closing_error_is_a_rate_limit() {
+    for stderr in [
+        "transcript\nERROR: Rate limit reached",
+        "transcript\nERROR: last status: 429 Too Many Requests\ntokens used\n1,234\n",
+        "transcript\nERROR: other\nmore\nERROR: too many requests\n",
+    ] {
+        assert!(limited(stderr), "missed: {stderr:?}");
+    }
+    for stderr in [
+        "",
+        "429 rate limit, reset in a minute",
+        "transcript\nerror: rate limit",
+        "transcript\nnot the start ERROR: rate limit",
+        "transcript\nERROR: rate limit\nmore\nERROR: other\ntokens used\n429\n",
+    ] {
+        assert!(!limited(stderr), "matched: {stderr:?}");
+    }
+}
+
+#[test]
+fn a_signalled_run_has_no_closing_error() {
+    let stderr = "transcript\nERROR: rate limit";
+    assert!(limited(stderr));
+    assert!(!ended_at_rate_limit(ExitStatus::from_raw(9), stderr));
+}
+
+#[test]
+fn a_spent_allowance_is_no_rate_limit() {
+    for error in [
+        "You've hit your usage limit. It will reset in 3 hours.",
+        "You\u{2019}ve hit your Usage Limit (429 Too Many Requests)",
+        "429: usage_limit_exceeded",
+        "rate limit: your workspace is out of credits",
+    ] {
+        assert!(!limited(&format!("transcript\nERROR: {error}")), "{error}");
+    }
+}
+
+#[test]
+fn a_trust_failure_is_no_rate_limit() {
+    assert!(!limited(
+        "Not inside a trusted directory and --skip-git-repo-check was not specified.\nERROR: rate limit"
+    ));
+}
 
 #[test]
 fn readers_cap_stored_bytes_and_report_failure() {

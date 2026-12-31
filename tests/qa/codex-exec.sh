@@ -56,7 +56,7 @@ record = {
 if record["provider"] == "codex":
     print("STDOUT_PROGRESS_SENTINEL", flush=True)
     if attempt == 1:
-        print("rate limit fixture", file=sys.stderr, flush=True)
+        print("transcript line\nERROR: rate limit fixture", file=sys.stderr, flush=True)
         sys.exit(1)
     if final is None:
         sys.exit(90)
