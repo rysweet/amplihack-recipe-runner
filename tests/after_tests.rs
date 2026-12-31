@@ -263,11 +263,31 @@ steps:
     assert_eq!(run.step("work")["status"], "completed");
     assert!(
         run.stderr
-            .contains("after failed for step 'work': stopped at its limit of 1 s"),
+            .contains("after failed for step 'work': exit status 124, from its limit of 1 s or from the command itself"),
         "{}",
         run.stderr
     );
     host.output_files_are_gone(1);
+}
+
+#[test]
+fn a_command_that_exits_with_124_is_not_said_to_have_met_the_limit() {
+    let host = Host::new();
+    let run = host.run(
+        r#"
+name: r
+steps:
+  - {id: limited, command: echo made, timeout: 600, after: exit 124}
+  - {id: free, command: echo made, after: exit 124}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    for warning in [
+        "after failed for step 'limited': exit status 124, from its limit of 600 s or from the command itself",
+        "after failed for step 'free': exit status 124\n",
+    ] {
+        assert!(run.stderr.contains(warning), "{}", run.stderr);
+    }
 }
 
 #[test]

@@ -791,15 +791,18 @@ with `timeout: 0`, it has no limit.
 it as to a bash step.
 
 On a bash step with a limit, a command that itself exits with status 124 cannot be
-told from one that the limit ended. The outcome is then `timed_out`.
+told from one that the limit ended. The outcome is then `timed_out`. The same holds
+for an `after` command under a limit: the warning about it then gives the status 124
+and names both causes.
 
 ### When the command fails
 
 A failing `after` does not change the result of the step: its status, output, error
 and duration stay, and the run goes on. The log has a warning that names the step
-and gives the exit status or the limit. It holds nothing that the command printed.
-When the command could not be started, for example because the output file could not
-be created, the warning gives the cause instead.
+and gives the exit status, and also the limit when that may have ended the command.
+It holds nothing that the command printed. When the command could not be started, for
+example because the output file could not be created, the warning gives the cause
+instead.
 
 What a failed command wrote to standard output and to standard error is kept in two
 private files (mode 0600), in the folder of `--log-dir` or in the temporary folder. A

@@ -69,8 +69,9 @@ impl<A: Adapter> After<'_, A> {
         let reason = match ending(&error) {
             Ending::Exited(status) => format!("exit status {status}"),
             Ending::Signalled => "ended by a signal".to_string(),
+            // A command that itself exits with 124 has this ending too.
             Ending::TimedOut => format!(
-                "stopped at its limit of {} s",
+                "exit status 124, from its limit of {} s or from the command itself",
                 step.timeout.unwrap_or_default()
             ),
             Ending::Unknown => format!("it could not be run: {error:#}"),
