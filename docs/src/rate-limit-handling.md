@@ -86,10 +86,11 @@ with context on the same line:
 - `429` counts as a number of its own, straight after a word that ends in `error`,
   `status`, `code`, `http` or `rejected`, after `request failed`, or after an HTTP
   version. Punctuation may stand between them. It also counts at the start of a
-  line that goes on with a JSON body holding `rate_limit_error`, as in
-  `429 {"type":"error","error":{"type":"rate_limit_error"}}`. `API Error: 429`, `status code 429`, `"code": 429` and
-  `HTTP/1.1 429` count; `src/foo.rs:429:5`, `line 429` and an id that contains
-  `429` do not.
+  line that goes on with `status code`, as in `429 status code (no body)`, or
+  with a JSON body holding `rate_limit_error`, as in
+  `429 {"type":"error","error":{"type":"rate_limit_error"}}`. `API Error: 429`,
+  `status code 429`, `"code": 429` and `HTTP/1.1 429` count; `src/foo.rs:429:5`,
+  `line 429` and an id that contains `429` do not.
 - `reset in` counts as whole words after `limit` or `quota`, as in
   `wait for your limit to reset in under a minute`.
 

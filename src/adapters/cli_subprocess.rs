@@ -732,14 +732,17 @@ fn output_reports_rate_limit(output: &str) -> bool {
 }
 
 /// `429` as a word of its own, straight after a status word or HTTP version, or
-/// at the start of a line that goes on with a `rate_limit_error` body.
+/// at the start of a line that goes on with `status code` or a
+/// `rate_limit_error` body.
 fn has_status_429(line: &str) -> bool {
-    if line
-        .trim_start()
-        .strip_prefix("429 {")
-        .is_some_and(|body| body.contains("rate_limit_error"))
-    {
-        return true;
+    if let Some(rest) = line.trim_start().strip_prefix("429 ") {
+        let has_error_body = rest.starts_with('{') && rest.contains("rate_limit_error");
+        let is_status = rest
+            .strip_prefix("status code")
+            .is_some_and(|end| !end.starts_with(is_word_char));
+        if has_error_body || is_status {
+            return true;
+        }
     }
     line.match_indices("429").any(|(at, number)| {
         let (before, after) = (&line[..at], &line[at + number.len()..]);
@@ -4218,6 +4221,7 @@ mod tests {
             "statusCode: 429",
             "Request failed: 429",
             r#"429 {"type":"error","error":{"type":"rate_limit_error"}}"#,
+            "429 status code (no body)",
             r#"{"error": {"code": 429, "status": "x"}}"#,
             r#"{\"code\":429}"#,
             "first line\nplease wait for your limit to RESET IN under a minute",
@@ -4244,6 +4248,8 @@ mod tests {
             "tests failed: 429",
             "429:    \"rate_limit_error\" => retry,",
             "src/foo.rs:429: rate_limit_error",
+            "src/foo.rs:429 status code (no body)",
+            "429 status codes checked",
             "\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac}\u{20ac} 429",
             "status\n429",
             "preset in",
