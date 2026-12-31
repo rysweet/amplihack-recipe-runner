@@ -8,7 +8,7 @@ use super::{
     DiagnosticArtifact, bash_env, record_bash_diagnostic, record_bash_stderr,
     terminal::TerminalState,
 };
-use crate::adapters::{Adapter, Ending, STEP_ID_ENV, ending, step_id_fits_env};
+use crate::adapters::{Adapter, Ending, STEP_ID_ENV, ending, step_id_fits_env, stop_signalled};
 use crate::context::RecipeContext;
 use crate::models::{AgentTurn, Step, StepResult, StepStatus, StepType, diagnostic_identifier};
 use anyhow::Context;
@@ -49,7 +49,7 @@ impl<A: Adapter> After<'_, A> {
         let Some(command) = &step.after else {
             return;
         };
-        if self.terminal.is_terminal() {
+        if self.terminal.is_terminal() || stop_signalled() {
             return;
         }
         let id = diagnostic_identifier(&step.id);

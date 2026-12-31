@@ -714,6 +714,40 @@ steps:
 }
 
 #[test]
+fn a_run_stopped_during_a_parallel_group_runs_no_command() {
+    let host = Host::new();
+    let pipe = host.root.join("pipe");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // The bash step ends when the agent closes the pipe, which is after the
+    // signal and, as a rule, before the runner looks at the agent again.
+    host.agent("exec 3> \"$FLAGS/pipe\"\nkill -TERM $PPID");
+    let run = host.run(
+        r#"
+name: r
+steps:
+  - {id: a, parallel_group: g, command: cat "$FLAGS/pipe", after: sh "$TOLD"}
+  - {id: b, parallel_group: g, prompt: hi, after: sh "$TOLD"}
+"#,
+    );
+    assert_ne!(run.code, Some(0));
+    assert!(
+        run.step("b")["error"]
+            .as_str()
+            .unwrap()
+            .contains("cancelled by signal"),
+        "{}",
+        run.result
+    );
+    assert!(host.events().is_empty());
+}
+
+#[test]
 fn a_recipe_with_a_return_runs_it_once_in_each_pass_before_the_return() {
     let host = Host::new();
     let run = host.run(

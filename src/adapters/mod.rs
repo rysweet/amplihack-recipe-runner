@@ -55,6 +55,16 @@ impl Ending {
 #[error("{0}")]
 pub(crate) struct AgentFailure(pub String, pub Ending);
 
+/// Whether a signal to stop has reached the runner while an agent step owns the
+/// signals. That step reports it only when it next looks, so a step beside it in
+/// a parallel group asks here.
+pub(crate) fn stop_signalled() -> bool {
+    #[cfg(unix)]
+    return codex_exec::check_cancellation().is_err();
+    #[cfg(not(unix))]
+    false
+}
+
 /// How the process behind a failed step ended, from the type of the error and
 /// never from its text.
 pub(crate) fn ending(error: &anyhow::Error) -> Ending {
