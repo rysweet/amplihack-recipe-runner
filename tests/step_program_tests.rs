@@ -578,6 +578,10 @@ fn every_limit_sentence_of_claude_gives_the_step_to_the_next_entry() {
             "You've hit your Sonnet limit · resets Jan 5, 3pm (UTC)",
             "You've hit your Fable limit · resets Jan 5, 3pm (UTC)",
             "You've hit your org's monthly spend limit · resets Feb 1",
+            // The launcher waits at any limit in this form, whatever its name.
+            "You've hit your monthly limit · resets Feb 1",
+            "  You\u{2019}ve hit your Haiku limit · resets Jan 5, 3pm (UTC)",
+            "Claude AI usage limit reached|1767625200",
         ],
     );
     assert!(missed.is_empty(), "not read as a usage limit: {missed:#?}");
@@ -603,6 +607,16 @@ fn a_failure_that_only_mentions_a_limit_ends_the_step() {
         ("claude", "the page describes the weekly limit"),
         ("claude", "You've hit your daily limit"),
         ("claude", "You've hit your hourly limit"),
+        (
+            "claude",
+            "the page says You've hit your monthly limit · resets Feb 1",
+        ),
+        ("claude", "Claude AI usage limit reached"),
+        ("claude", "Claude AI usage limit reached|soon"),
+        (
+            "claude",
+            "it prints Claude AI usage limit reached|1767625200",
+        ),
         (
             "claude",
             "You've hit your stride\nthe spend limit is a setting",

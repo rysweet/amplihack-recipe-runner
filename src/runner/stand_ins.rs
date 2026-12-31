@@ -166,3 +166,67 @@ impl<A: Adapter> RecipeRunner<A> {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    struct Limited;
+
+    impl Adapter for Limited {
+        fn execute_agent_step(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: &str,
+            _: Option<&str>,
+            _: Option<u64>,
+            _: &std::collections::HashMap<String, String>,
+        ) -> anyhow::Result<String> {
+            anyhow::bail!("You've hit your session limit\n--- stderr-log: kept.log")
+        }
+        fn execute_bash_step(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<u64>,
+            _: &std::collections::HashMap<String, String>,
+        ) -> anyhow::Result<String> {
+            unreachable!("the test runs an agent step")
+        }
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn name(&self) -> &str {
+            "limited"
+        }
+    }
+
+    #[test]
+    fn a_limit_that_cannot_be_cleared_ends_the_step_and_keeps_its_failure() {
+        let mut runner = RecipeRunner::new(Limited);
+        runner.recovery = Some(
+            serde_json::from_value(serde_json::json!({
+                "socket": "/no/such/writer", "token": "t", "prefix": "", "generation": 0
+            }))
+            .unwrap(),
+        );
+        let resolved = ResolvedLaunch {
+            stand_ins: vec![AgentTurn {
+                entry: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let launch = resolved.agent_launch("review", "hi".into(), ".", None);
+        let mut turns = Vec::new();
+        let error = runner.run_agent(&resolved, launch, &mut turns).unwrap_err();
+        let text = format!("{error:#}");
+        assert_eq!(turns.len(), 1);
+        assert!(text.contains("durable recovery failed"), "{text}");
+        assert!(text.contains("You've hit your session limit"), "{text}");
+        assert!(text.contains("stderr-log: kept.log"), "{text}");
+    }
+}
