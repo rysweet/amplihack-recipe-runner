@@ -283,6 +283,31 @@ impl RecipeParser {
             emit_field_warnings: false,
         }
     }
+
+    /// Check every `return_to` of a recipe that has an `extends`, as a run does
+    /// before its first step: a target may be a step of the base.
+    ///
+    /// A base that cannot be read is an error only when the recipe itself holds
+    /// a `return_to`, whose target then stays unknown.
+    pub fn validate_inherited_returns(
+        &self,
+        recipe: &Recipe,
+        search_dirs: &[PathBuf],
+    ) -> Result<(), ParseError> {
+        if recipe.extends.is_none() {
+            return Ok(());
+        }
+        let mut effective = recipe.clone();
+        let resolved =
+            resolve_extends_with_visited(self, &mut effective, search_dirs, &mut HashSet::new());
+        match resolved {
+            Ok(()) => {
+                validate_returns(&effective).map_err(|error| ParseError::Invalid(error.message))
+            }
+            Err(error) if recipe.steps.iter().any(|step| step.return_to.is_some()) => Err(error),
+            Err(_) => Ok(()),
+        }
+    }
 }
 
 /// Keep successful YAML decoding authoritative, with strict JSON as a fallback.
@@ -589,10 +614,16 @@ pub fn resolve_extends(recipe: &mut Recipe, search_dirs: &[PathBuf]) -> Result<(
         "resolve_extends: resolving extends for recipe '{}'",
         crate::models::diagnostic_identifier(&recipe.name)
     );
-    resolve_extends_with_visited(recipe, search_dirs, &mut HashSet::new())
+    resolve_extends_with_visited(
+        &RecipeParser::new(),
+        recipe,
+        search_dirs,
+        &mut HashSet::new(),
+    )
 }
 
 fn resolve_extends_with_visited(
+    parser: &RecipeParser,
     recipe: &mut Recipe,
     search_dirs: &[PathBuf],
     visited: &mut HashSet<String>,
@@ -621,12 +652,11 @@ fn resolve_extends_with_visited(
         ))
     })?;
 
-    let parser = RecipeParser::new();
     let mut parent = parser.parse_file(&parent_path)?;
 
     // Recursively resolve parent's extends before merging
     if parent.extends.is_some() {
-        resolve_extends_with_visited(&mut parent, search_dirs, visited)?;
+        resolve_extends_with_visited(parser, &mut parent, search_dirs, visited)?;
     }
 
     // Merge context: start with parent, child overrides
@@ -709,9 +739,10 @@ mod tests {
         assert!(!error.contains(raw));
         let mut cyclic = recipe;
         let mut visited = HashSet::from([raw.to_string()]);
-        let error = resolve_extends_with_visited(&mut cyclic, &[], &mut visited)
-            .unwrap_err()
-            .to_string();
+        let error =
+            resolve_extends_with_visited(&RecipeParser::new(), &mut cyclic, &[], &mut visited)
+                .unwrap_err()
+                .to_string();
         assert!(
             error.contains(&format!("Circular extends detected: '{escaped}'")),
             "{error}"

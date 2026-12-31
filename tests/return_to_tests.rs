@@ -96,6 +96,12 @@ impl Host {
     }
 
     fn run(&self, recipe: &str, args: &[&str]) -> Run {
+        self.run_beneath(recipe, args, None)
+    }
+
+    /// A run whose recovery store another process keeps, as the parent does
+    /// when a step of a recoverable run starts the runner.
+    fn run_beneath(&self, recipe: &str, args: &[&str], attachment: Option<&str>) -> Run {
         self.recipe("main", recipe);
         for entry in std::fs::read_dir(self.root.join("tmp")).unwrap() {
             let _ = std::fs::remove_file(entry.unwrap().path());
@@ -115,6 +121,7 @@ impl Host {
             .env("EVENTS", self.root.join("events"))
             .env("FLAGS", &self.root)
             .env("RECIPE_RUNNER_NO_UPDATE_CHECK", "1")
+            .envs(attachment.map(|value| ("AMPLIHACK_RECOVERY_ATTACHMENT", value)))
             .output()
             .unwrap();
         let log = std::fs::read_dir(self.root.join("tmp"))
@@ -1032,6 +1039,48 @@ fn an_extending_recipe_returns_to_an_inherited_step() {
     );
 }
 
+#[test]
+fn validate_only_checks_a_return_of_an_extending_recipe() {
+    let host = Host::new();
+    host.recipe("base", "name: base\nsteps:\n  - {id: a, command: 'true'}\n");
+    let extending = |base: &str, target: &str| {
+        format!(
+            "name: child\nextends: {base}\nsteps:\n  - {{id: b, command: 'true', return_to: {{step: {target}, when: 'false'}}}}\n  - {{id: c, command: 'true'}}\n"
+        )
+    };
+    let run = host.run(&extending("base", "a"), &["--validate-only"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    for (base, target, reason) in [
+        ("base", "c", "later step 'c'"),
+        ("base", "nowhere", "unknown step 'nowhere'"),
+        ("missing", "a", "Parent recipe 'missing' not found"),
+    ] {
+        let run = host.run(&extending(base, target), &["--validate-only"]);
+        assert_eq!(run.code, Some(2), "{reason}: {}", run.stdout);
+        assert!(run.stderr.contains(reason), "{reason}: {}", run.stderr);
+        assert!(!run.stdout.contains("is valid"), "{}", run.stdout);
+    }
+
+    // The base holds the field, and the extending recipe repeats its target.
+    host.recipe(
+        "loop",
+        "name: loop\nsteps:\n  - {id: a, command: 'true'}\n  - {id: b, command: 'true', return_to: {step: a, when: 'false'}}\n",
+    );
+    let run = host.run(
+        "name: child\nextends: loop\nsteps:\n  - {id: a, command: 'true'}\n",
+        &["--validate-only"],
+    );
+    assert_eq!(run.code, Some(2), "{}", run.stdout);
+    assert!(run.stderr.contains("more than one step"), "{}", run.stderr);
+
+    // Without the field, a base that is not found is no error here, as before.
+    let run = host.run(
+        "name: child\nextends: missing\nsteps:\n  - {id: a, command: 'true'}\n",
+        &["--validate-only"],
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+}
+
 const HOOKS: &str = r#"
 hooks:
   pre_step: echo pre >> "$EVENTS"
@@ -1331,6 +1380,67 @@ steps:
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(host.events(), ["a", "a", "a"]);
     assert!(host.tree("a").get("returns").is_none());
+}
+
+/// The recovery writer of a parent that does not know returns: it refuses their
+/// operations and accepts every other one.
+fn older_parent(socket: &std::path::Path) -> String {
+    use std::io::{Read, Write};
+    let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+    let client = json!({"socket": socket, "token": "t", "prefix": "p", "generation": 0});
+    let attachment = client.to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).unwrap();
+            let mut frame = vec![0; u32::from_be_bytes(length) as usize];
+            stream.read_exact(&mut frame).unwrap();
+            let request: Value = serde_json::from_slice(&frame).unwrap();
+            let operation = &request["operation"];
+            let reply = match operation["operation"].as_str().unwrap() {
+                "go_back" | "returns" => json!({"value": null, "error": "rejected"}),
+                "enter" | "attach" | "renew" => json!({"value": client, "error": null}),
+                _ => json!({"value": null, "error": null}),
+            };
+            let reply = reply.to_string();
+            stream
+                .write_all(&(reply.len() as u32).to_be_bytes())
+                .unwrap();
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+    attachment
+}
+
+#[test]
+fn a_parent_that_cannot_store_a_return_is_named_before_a_step_runs() {
+    let host = Host::new();
+    let attachment = older_parent(&host.root.join("s"));
+    for policy in [
+        "",
+        "recovery: {version: 1, persist: {context: [], outputs: []}}\n",
+    ] {
+        let run = |field: &str| {
+            host.run_beneath(
+                &format!(
+                    "name: nested\n{policy}steps:\n  - {{id: a, command: 'echo a >> \"$EVENTS\"'}}\n  - {{id: b, command: 'echo b >> \"$EVENTS\"'{field}}}\n"
+                ),
+                &["--output-format", "json"],
+                Some(&attachment),
+            )
+        };
+        let refused = run(", return_to: {step: a, when: recipe_pass < 2}");
+        assert_eq!(refused.code, Some(1), "{}", refused.stderr);
+        assert!(host.events().is_empty());
+        let error = refused.result()["step_results"][0]["error"].to_string();
+        assert!(error.contains("return_to"), "{error}");
+        assert!(error.contains("older version"), "{error}");
+
+        let without = run("");
+        assert_eq!(without.code, Some(0), "{}", without.stderr);
+        assert_eq!(host.events(), ["a", "b"]);
+    }
 }
 
 #[test]

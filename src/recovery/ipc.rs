@@ -285,9 +285,17 @@ impl Client {
     }
     /// The returns that the recipe at `path` made before it was interrupted.
     pub fn returns(&self, path: String) -> Result<Option<StoredReturns>> {
-        Ok(serde_json::from_value(
-            self.call(Operation::Returns { path })?,
-        )?)
+        let stored = self.call(Operation::Returns { path }).map_err(|error| {
+            if self.prefix.is_empty() {
+                return error;
+            }
+            // The parent process keeps the store, and may be another build.
+            anyhow::anyhow!(
+                "the parent runner did not answer for return_to: {error}. It may be an older \
+                 version, which cannot store a return; run parent and child with the same version"
+            )
+        })?;
+        Ok(serde_json::from_value(stored)?)
     }
     pub fn attach(&self, prefix: String) -> Result<Self> {
         Ok(serde_json::from_value(

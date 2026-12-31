@@ -394,6 +394,11 @@ never reach a launcher — a leading `-`, whitespace, a control or format
 character, or more than 256 bytes. Each is a parse error naming the step, and
 the command exits `2`.
 
+For a recipe with `extends`, the targets of `return_to` are checked with the steps of
+the base recipe, which is looked for in the directories given with `-R`. A recipe that
+holds a `return_to` and whose base is not found there is an error too, as it is in a
+run.
+
 Two kinds of value are outside what this reports. A `model:` or `effort:`
 holding a `{{…}}` [placeholder](#template-references) is **not** checked here:
 its value exists only once the step has its context at run time. Neither is a

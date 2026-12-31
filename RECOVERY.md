@@ -114,6 +114,11 @@ uses count as inputs of the step, as those in its `condition` do.
 A changed recipe definition drops the stored returns of that recipe. The run then
 starts in its first pass, and a line on standard error says so.
 
+When a step of a recoverable run starts another runner, the parent runner keeps the
+store for both. A parent of an older version that does not know `return_to` cannot
+store a return. A recipe with the field then fails before its first step, and the
+error says that the parent may be an older version. Use the same version for both.
+
 ## Storage and delegation
 
 Recovery files live in the admitted private directory, outside disposable

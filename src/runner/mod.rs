@@ -1081,16 +1081,19 @@ impl<A: Adapter> RecipeRunner<A> {
 
     /// Take over the returns that an interrupted run of this recipe stored. A
     /// recipe without a recovery policy stores none: no step of it is restored.
+    /// It asks too, so that a store that cannot take a return stops the recipe
+    /// before its first step and not after the first pass.
     #[cfg(unix)]
     fn load_returns(&self, recipe: &Recipe, returns: &mut Returns) -> anyhow::Result<()> {
         let Some(client) = self.recovery.as_ref().filter(|_| !self.dry_run) else {
             return Ok(());
         };
+        let path = self.invocation_path.borrow().clone();
+        let interrupted = client.returns(path.clone())?;
         if recipe.recovery.as_ref().is_none_or(|p| p.version != 1) {
             return Ok(());
         }
-        let path = self.invocation_path.borrow().clone();
-        if !returns.store(client.returns(path.clone())?)? {
+        if !returns.store(interrupted)? {
             eprintln!("recipe recovery: stored pass dropped, the recipe changed: {path}");
             client.go_back(path, Vec::new(), None)?;
         }
