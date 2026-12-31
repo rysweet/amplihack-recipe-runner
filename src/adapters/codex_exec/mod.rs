@@ -26,8 +26,8 @@ pub(super) use cancellation::{Cancellation, check_cancellation};
 pub(super) use diagnostics::ExitFailure;
 #[cfg(unix)]
 use diagnostics::{
-    DiagnosticReader, classify_failure, drain_diagnostics, ended_at_rate_limit, join_readers,
-    trusted_directory_failure,
+    DiagnosticReader, USAGE_LIMIT, classify_failure, drain_diagnostics, ended_at_rate_limit,
+    ended_at_usage_limit, join_readers, trusted_directory_failure,
 };
 #[cfg(unix)]
 use final_output::read_final_output;
@@ -108,7 +108,11 @@ fn execute_with_readers(
                 Err(ExitFailure {
                     status,
                     rate_limited,
-                    classification: classify_failure(&diagnostic, rate_limited),
+                    classification: if ended_at_usage_limit(status, &diagnostic) {
+                        USAGE_LIMIT
+                    } else {
+                        classify_failure(&diagnostic, rate_limited)
+                    },
                 }
                 .into())
             }

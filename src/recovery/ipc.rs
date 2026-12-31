@@ -567,6 +567,12 @@ impl Drop for Scope {
         }
     }
 }
+/// Give what the current scope starts from now on another attachment.
+///
+/// It must be for the prefix of the scope, which retires that prefix at its end.
+pub(crate) fn replace_current(client: Client) {
+    CURRENT.with(|c| c.replace(Some(client)));
+}
 pub fn current_environment() -> Result<Option<String>> {
     CURRENT.with(|c| c.borrow().as_ref().map(Client::environment).transpose())
 }

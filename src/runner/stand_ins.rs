@@ -5,14 +5,19 @@
 //! or rate limit. Each entry is a fresh launch with the same prompt and inputs.
 
 use super::{RecipeRunner, ResolvedLaunch};
-use crate::adapters::{Adapter, AgentLaunch, USAGE_LIMIT_WAIT_ENV, limit_reason};
+use crate::adapters::{
+    Adapter, AgentLaunch, OVERFLOW_ENV, OVERFLOW_OFF, USAGE_LIMIT_WAIT_ENV, limit_reason,
+};
 use crate::context::RecipeContext;
 use crate::models::{
     AgentTurn, LaunchField, check_agent_binary, check_launch_value, diagnostic_identifier,
 };
 use serde_json::Value;
 
-/// Resolve a step's `stand_ins`. A key left out takes the value in `step`.
+/// Resolve a step's `stand_ins`. A key left out takes the value in `step`,
+/// except in an entry that names another program than the step's: a model or an
+/// effort of one program may mean nothing to another, so such an entry has only
+/// what it names. `run_program` is the program of a step that has none.
 ///
 /// Text written in the recipe is rendered once. A list that arrives as text was
 /// rendered as a whole, so its strings are not rendered again: substituted text
@@ -21,6 +26,7 @@ pub(super) fn resolve(
     raw: Option<&Value>,
     ctx: &RecipeContext,
     step: &AgentTurn,
+    run_program: Option<&str>,
 ) -> Result<Vec<AgentTurn>, String> {
     let not_a_list = || "'stand_ins' is not a list of maps".to_string();
     let (entries, written_in_recipe) = match raw {
@@ -40,7 +46,7 @@ pub(super) fn resolve(
         let entry = entry.as_object().ok_or_else(not_a_list)?;
         let mut turn = AgentTurn {
             entry: index + 1,
-            ..step.clone()
+            ..Default::default()
         };
         for (key, value) in entry {
             let text = match value {
@@ -67,6 +73,12 @@ pub(super) fn resolve(
                 *field = Some(text.to_string());
             }
         }
+        let program = step.agent_binary.as_deref().or(run_program);
+        if turn.agent_binary.is_none() || turn.agent_binary.as_deref() == program {
+            turn.model = turn.model.or_else(|| step.model.clone());
+            turn.effort = turn.effort.or_else(|| step.effort.clone());
+        }
+        turn.agent_binary = turn.agent_binary.or_else(|| step.agent_binary.clone());
         Ok(turn)
     };
     entries
@@ -85,9 +97,11 @@ impl<A: Adapter> RecipeRunner<A> {
     /// Starts with the entry of the last turn in `turns`, so that a repair of
     /// an answer goes to the entry that gave it. Adds one turn per launch.
     ///
-    /// The launcher's usage wait is off on every turn that another entry can
-    /// follow, so that a spent allowance comes back as a failure. The last
-    /// entry, and a step without stand-ins, keep the usual wait.
+    /// The launcher's usage wait and the short retries of a rate limit are off
+    /// on every turn that another entry can follow, so that a limit comes back
+    /// at once as a failure. The last entry, and a step without stand-ins, keep
+    /// both. A step that names its program or its stand-ins is never moved to
+    /// another program by the launcher.
     pub(super) fn run_agent(
         &self,
         resolved: &ResolvedLaunch,
@@ -106,7 +120,13 @@ impl<A: Adapter> RecipeRunner<A> {
             launch.model.clone_from(&chosen.model);
             launch.effort.clone_from(&chosen.effort);
             launch.env.clone_from(&resolved.env);
-            if entry < last {
+            if resolved.names_program || last > 0 {
+                launch
+                    .env
+                    .insert(OVERFLOW_ENV.to_string(), OVERFLOW_OFF.to_string());
+            }
+            launch.can_hand_over = entry < last;
+            if launch.can_hand_over {
                 launch
                     .env
                     .insert(USAGE_LIMIT_WAIT_ENV.to_string(), "0".to_string());
@@ -140,6 +160,8 @@ impl<A: Adapter> RecipeRunner<A> {
             if entry == last || reason.is_none() || self.terminal.is_terminal() {
                 return Err(error);
             }
+            #[cfg(unix)]
+            self.clear_reported_limit(&launch.step_id)?;
             entry += 1;
         }
     }

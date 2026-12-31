@@ -55,6 +55,8 @@ struct ResolvedLaunch {
     /// The program, model and effort of the step itself. The program is absent
     /// when the step neither names nor inherits one.
     step: AgentTurn,
+    /// Whether the step itself names its program, rather than inherits it.
+    names_program: bool,
     /// Who takes the step next after a limit. Empty for any step that is not
     /// an agent step.
     stand_ins: Vec<AgentTurn>,
@@ -78,7 +80,8 @@ fn render_launch_value(raw: Option<&str>, ctx: &RecipeContext) -> Option<String>
 impl ResolvedLaunch {
     /// Resolve a step's program, model, effort, context mode and stand-ins
     /// against `ctx`. `inherited` is the program that a parent recipe step
-    /// named; the step takes it when it names none.
+    /// named; the step takes it when it names none. `run_program` is the
+    /// program of the run, which a step without either one uses.
     ///
     /// Fails the step when a rendered value could not reach an argument vector
     /// or an environment safely. The rules themselves live in
@@ -92,6 +95,7 @@ impl ResolvedLaunch {
         step: &Step,
         ctx: &RecipeContext,
         inherited: Option<&str>,
+        run_program: Option<&str>,
     ) -> Result<Self, StepExecutionError> {
         let is_agent = step.effective_type() == StepType::Agent;
         let failure = |message: String| StepExecutionError {
@@ -117,6 +121,7 @@ impl ResolvedLaunch {
         if let Some(name) = named.as_deref() {
             check_agent_binary(name).map_err(|reason| failure(format!("rendered {reason}")))?;
         }
+        let names_program = named.is_some();
         let own = AgentTurn {
             agent_binary: named.or_else(|| inherited.map(str::to_string)),
             model,
@@ -124,13 +129,14 @@ impl ResolvedLaunch {
             ..Default::default()
         };
         let stand_ins = if is_agent {
-            stand_ins::resolve(step.stand_ins.as_ref(), ctx, &own).map_err(failure)?
+            stand_ins::resolve(step.stand_ins.as_ref(), ctx, &own, run_program).map_err(failure)?
         } else {
             Vec::new()
         };
 
         Ok(Self {
             step: own,
+            names_program,
             stand_ins,
             // `and_then` rather than a rejection: the parser already refused
             // anything that is not `minimal`, so the only direction this can
@@ -173,6 +179,7 @@ impl ResolvedLaunch {
             timeout: None,
             env: self.env.clone(),
             agent_binary: self.step.agent_binary.clone(),
+            can_hand_over: false,
         }
     }
 }
@@ -1053,6 +1060,23 @@ impl<A: Adapter> RecipeRunner<A> {
             self.recovery.clone(),
         ))
     }
+    /// Clear a limit that was reported for a step, before its next entry starts.
+    ///
+    /// The launcher may have renewed the attachment it was given, which revokes
+    /// it. So the runner attaches again, and renews that: this clears the
+    /// report, and the next entry has an attachment that is valid.
+    #[cfg(unix)]
+    fn clear_reported_limit(&self, step_id: &str) -> anyhow::Result<()> {
+        if let Some(owner) = &self.recovery {
+            let prefix = format!("{}/{step_id}", self.invocation_path.borrow());
+            let renewed = owner
+                .attach(prefix)
+                .and_then(|client| client.renew())
+                .map_err(|error| anyhow::anyhow!("durable recovery failed: {error}"))?;
+            crate::recovery::ipc::replace_current(renewed);
+        }
+        Ok(())
+    }
     #[cfg(unix)]
     fn execute_recoverable_group(
         &self,
@@ -1344,7 +1368,12 @@ impl<A: Adapter> RecipeRunner<A> {
         let launch = if step.effective_type() == StepType::Bash {
             ResolvedLaunch::default()
         } else {
-            match ResolvedLaunch::resolve(step, ctx, self.program.borrow().as_deref()) {
+            match ResolvedLaunch::resolve(
+                step,
+                ctx,
+                self.program.borrow().as_deref(),
+                self.adapter.agent_binary(),
+            ) {
                 Ok(launch) => launch,
                 Err(e) => {
                     error!("{}", e);

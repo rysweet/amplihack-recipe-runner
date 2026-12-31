@@ -602,25 +602,47 @@ rate limit turns the step's own configuration away:
 ```
 
 Each entry has the optional keys `agent_binary`, `model` and `effort`. A key that
-is left out, or is empty, takes the value of the step. In the example the first
-stand-in is the step's program with `sonnet`, and both stand-ins use the effort
-`high`.
+is empty counts as left out.
+
+- An entry that names no program, or the program of the step, takes the step's
+  `model` and `effort` for a key that is left out.
+- An entry that names another program takes neither. A key that is left out means
+  that program's default.
+
+The program of the step is its own `agent_binary`, or the program of the run when
+the step names none. In the example the first stand-in is the step's program with
+`sonnet` and the effort `high`. The second is `copilot` with `gpt-5` and no effort.
 
 The step's own configuration takes the first turn. A stand-in is taken only when
 the turn before it **failed** and the runner reads that failure as one of these:
 
-- a usage limit, when the client reports that a session or usage limit is
-  reached;
-- a rate limit that is still there after the
-  [short retries](rate-limit-handling.md), which come first and are unchanged.
+- a usage limit, when the client reports that an allowance is spent;
+- a [rate limit](rate-limit-handling.md#what-counts-as-a-rate-limit).
 
-Not every client's spent allowance is read as a usage limit. A Codex or Copilot
-turn whose allowance is spent is reported as a general failure, so it does not
-give the step to a stand-in. A rate limit of either client does.
+These reports count as a usage limit, in any letter case:
+
+- of Claude Code, `You've hit your` followed by `limit`, `session limit`,
+  `5-hour limit`, `weekly limit`, `usage limit`, `Opus limit`, `Sonnet limit` or
+  `Fable limit`, or by a text with `spend limit` on the same line;
+- `You've reached your usage limit`;
+- of Codex, a closing error that opens with `You've hit your usage limit` or
+  `Usage limit reached. You've reached your usage limit`.
+
+Not every spent allowance is read as a usage limit. A Codex workspace that is out
+of credits, for example, is a general failure and does not give the step to a
+stand-in.
 
 Any other failure ends the step. A successful answer that mentions a limit is an
-answer. Each entry is tried once, as a fresh session with the same prompt. When
-every entry meets a limit, the failure of the last one ends the step.
+answer. When every entry meets a limit, the failure of the last one ends the step.
+
+An entry that another can follow is launched once: its first rate limit gives the
+step to the next entry. The last entry makes the
+[short retries](rate-limit-handling.md) of a rate limit, as a step without
+`stand_ins` does.
+
+Each entry is a fresh session with the same prompt. It starts on the work tree as
+the failed turn left it, which that turn may have changed. Each entry has the
+step's whole `timeout`, so a step can take that long once for each entry.
 
 ### The usage wait
 
@@ -629,6 +651,22 @@ entry can follow, the runner starts the agent with
 `AMPLIHACK_USAGE_LIMIT_WAIT=0`, also when the step's `env` sets that variable.
 The limit then comes back as a failure and the next entry can take the step. The
 last entry keeps the usual wait, and so does a step without `stand_ins`.
+
+Everything that the agent starts inherits the switched-off wait, a nested recipe
+run included.
+
+### The launcher's overflow
+
+The launcher can run a step again on another program when the step's own cannot
+run it. Its setting is `AMPLIHACK_OVERFLOW_HARNESSES`. The runner sets it to `off`
+on every launch of a step that names `agent_binary` or has stand-ins, the last
+entry included and also when the step's `env` sets that variable. So only the
+recipe moves such a step, and its record names the program that ran. Everything
+that the agent starts inherits the setting.
+
+A step that names neither field has the value of the runner's environment. This
+includes a step of a child run that only inherits its program from the recipe step
+above it.
 
 ### Passing the whole list in
 

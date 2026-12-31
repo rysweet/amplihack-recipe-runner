@@ -26,3 +26,4 @@
 - [Codex Lifecycle](codex-lifecycle.md)
 - [Environment Budget & Safe Spawning](env-budget.md)
 - [Step Context Contract](step-context-contract.md)
+- [Design of the Step Fields](design-step-fields.md)

@@ -888,6 +888,21 @@ impl RateLimitConfig {
             fallback_auto_model,
         }
     }
+
+    /// The configuration for one launch. A launch that another entry of the
+    /// step can follow makes one attempt, with the entry's own model.
+    fn for_launch(can_hand_over: bool) -> Self {
+        let configured = Self::from_env();
+        if can_hand_over {
+            Self {
+                max_retries: 0,
+                fallback_auto_model: false,
+                ..configured
+            }
+        } else {
+            configured
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1432,6 +1447,7 @@ impl CLISubprocessAdapter {
             timeout,
             &[],
             &HashMap::new(),
+            RateLimitConfig::from_env(),
         )
     }
 
@@ -1457,6 +1473,7 @@ impl CLISubprocessAdapter {
         timeout: Option<u64>,
         contract_env: &[(&str, &str)],
         step_env: &HashMap<String, String>,
+        rl_config: RateLimitConfig,
     ) -> Result<String, anyhow::Error> {
         // SR-10: `model` is rendered from RecipeContext after #219, so it is
         // untrusted data. Log its presence and length only, never its text.
@@ -1530,7 +1547,6 @@ impl CLISubprocessAdapter {
             #[cfg(unix)]
             let cancellation = super::codex_exec::Cancellation::install()?;
             let result = (|| {
-                let config = RateLimitConfig::from_env();
                 let mut attempt = 0;
                 loop {
                     let resources = tempfile::tempdir()
@@ -1560,14 +1576,14 @@ impl CLISubprocessAdapter {
                     match result {
                         Err(error)
                             if super::codex_exec::retryable(&error)
-                                && attempt < config.max_retries =>
+                                && attempt < rl_config.max_retries =>
                         {
                             attempt += 1;
                             log::warn!("Codex rate limit; retrying attempt {attempt}");
                             let delay = backoff_delay(
                                 attempt,
-                                config.base_delay_secs,
-                                config.max_delay_secs,
+                                rl_config.base_delay_secs,
+                                rl_config.max_delay_secs,
                             );
                             let started = Instant::now();
                             while started.elapsed() < delay {
@@ -1604,6 +1620,7 @@ impl CLISubprocessAdapter {
             timeout,
             contract_env,
             step_env,
+            rl_config,
         );
         #[cfg(unix)]
         let result = super::codex_exec::finish_resources(result, cancellation.close());
@@ -1621,6 +1638,7 @@ impl CLISubprocessAdapter {
         timeout: Option<u64>,
         contract_env: &[(&str, &str)],
         step_env: &HashMap<String, String>,
+        rl_config: RateLimitConfig,
     ) -> Result<String, anyhow::Error> {
         // Own the private prompt and output files until all attempts finish.
         // The agent process itself runs from the resolved repo cwd.
@@ -1649,7 +1667,6 @@ impl CLISubprocessAdapter {
         // Bounded rate-limit retry loop (#839). Total executions = 1 + max_retries.
         // Only transient rate-limit failures are retried with exponential
         // backoff; every other failure still fails fast on the first attempt.
-        let rl_config = RateLimitConfig::from_env();
         let total_executions = rl_config.max_retries.saturating_add(1);
 
         let mut attempt: u32 = 1;
@@ -2024,6 +2041,7 @@ impl Adapter for CLISubprocessAdapter {
             timeout,
             &[],
             extra_env,
+            RateLimitConfig::from_env(),
         )
     }
 
@@ -2051,6 +2069,7 @@ impl Adapter for CLISubprocessAdapter {
             launch.timeout,
             &launch.contract_env(),
             &launch.env,
+            RateLimitConfig::for_launch(launch.can_hand_over),
         )
     }
 
