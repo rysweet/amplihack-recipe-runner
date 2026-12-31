@@ -805,6 +805,7 @@ impl RateLimitConfig {
     }
 }
 
+#[derive(Clone)]
 pub struct CLISubprocessAdapter {
     cli: String,
     working_dir: String,
@@ -1877,7 +1878,7 @@ impl CLISubprocessAdapter {
 
                 // Retries exhausted on a persistent rate limit: fail explicitly
                 // with a clear message — never loop forever.
-                anyhow::bail!(
+                return Err(super::PersistentRateLimit(format!(
                     "amplihack {} failed: rate limit persisted after {} retries \
                      ({} total attempts, last exit {})\n--- stdout (tail) ---\n{}\n\
                      --- stderr (tail) ---\n{}\n--- stderr-log: {}",
@@ -1888,7 +1889,8 @@ impl CLISubprocessAdapter {
                     crate::safe_tail(&stdout, 2000),
                     stderr_tail,
                     stderr_file.display()
-                );
+                ))
+                .into());
             }
 
             // Non-rate-limit failure: preserve the existing fail-fast message.
@@ -1950,7 +1952,13 @@ impl Adapter for CLISubprocessAdapter {
     /// to the command line.
     fn execute_agent_launch(&self, launch: &super::AgentLaunch) -> Result<String, anyhow::Error> {
         log::debug!("CLISubprocessAdapter::execute_agent_launch: {launch:?}");
-        self.launch_agent_process(
+        // Every decision about a program follows `cli`, so a launch that names
+        // one runs on a copy of this adapter with that program.
+        let selected = launch
+            .agent_binary
+            .as_deref()
+            .map(|program| self.clone().with_binary(program));
+        selected.as_ref().unwrap_or(self).launch_agent_process(
             &launch.prompt,
             launch.system_prompt.as_deref(),
             launch.model.as_deref(),
@@ -2114,6 +2122,10 @@ impl Adapter for CLISubprocessAdapter {
     fn name(&self) -> &str {
         log::trace!("CLISubprocessAdapter::name: returning 'cli-subprocess'");
         "cli-subprocess"
+    }
+
+    fn agent_binary(&self) -> Option<&str> {
+        Some(&self.cli)
     }
 }
 

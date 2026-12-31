@@ -70,7 +70,8 @@ recipe-runner-rs deploy.yaml --no-update-check
 ### `--agent-binary <PROVIDER>`
 
 Select the agent provider, for example `claude`, `copilot`, or `codex`. Takes
-precedence over `AMPLIHACK_AGENT_BINARY`; the default is `claude`.
+precedence over `AMPLIHACK_AGENT_BINARY`; the default is `claude`. A step can name
+another program with [`agent_binary`](yaml-format.md#program-of-a-step-agent_binary).
 
 ```bash
 recipe-runner-rs review.yaml --agent-binary codex
@@ -502,7 +503,7 @@ Directory where JSONL audit log files are written. Each recipe run produces one 
 
 By default a failure to create the log or write an entry is logged as a warning and the run continues. With `--require-audit` (which needs `--audit-dir`), a log that cannot be opened fails the run before any step runs, and an entry that cannot be written fails its step and stops the run.
 
-Each line is a step record. Agent steps may carry `context_mode`, `model` and `effort`; see [Step records](step-context-contract.md#step-records) for when each is written and when it is omitted.
+Each line is a step record. Agent steps carry `agent_binary` and may carry `context_mode`, `model`, `effort` and `turns`; see [Step records](step-context-contract.md#step-records) for when each is written and when it is omitted.
 
 ```bash
 # Write audit logs to a directory
@@ -539,7 +540,7 @@ recipe-runner-rs deploy.yaml --output-format json --progress 2>/dev/null
 ```
 
 The `step_results` array holds the same step records that [`--audit-dir`](#--audit-dir-dir) writes as JSONL,
-so an agent step may carry the optional `context_mode`, `model` and `effort` keys described under
+so an agent step carries `agent_binary` and may carry the optional `context_mode`, `model`, `effort` and `turns` keys described under
 [Step records](step-context-contract.md#step-records). They are absent on steps they do not apply to, which
 keeps every other step's object unchanged.
 

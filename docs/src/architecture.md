@@ -256,11 +256,12 @@ struct StepResult {
     error:    Option<String>,
     duration: Duration,
 
-    // Agent launches only; omitted from serialization when absent, so a step
-    // that declares none of them serializes exactly as it did before.
+    // Agent launches only; omitted from serialization when absent.
     context_mode: Option<String>,       // "minimal", as launched
     model:        Option<String>,       // rendered, as launched
     effort:       Option<String>,       // rendered, as launched
+    agent_binary: Option<String>,       // the program that ran the step
+    turns:        Vec<AgentTurn>,       // only for a step with stand-ins
 }
 
 struct RecipeResult {
@@ -272,7 +273,7 @@ struct RecipeResult {
 }
 ```
 
-The three optional `StepResult` fields reach `--output-format json`, the
+The optional `StepResult` fields reach `--output-format json`, the
 `--audit-dir` JSONL log and the recovery store alike; see
 [Step records](step-context-contract.md#step-records) for when each is written.
 
@@ -340,6 +341,11 @@ pub trait Adapter: Sync {
 
     fn is_available(&self) -> bool;
     fn name(&self) -> &str;
+
+    /// The program that runs a step which names none, for the step's record.
+    fn agent_binary(&self) -> Option<&str> {
+        None
+    }
 }
 ```
 
@@ -350,15 +356,22 @@ takes one `AgentLaunch` value instead of a parameter list. `AgentLaunch` holds
 everything `execute_agent_step` takes — prompt, agent name, system prompt, mode,
 working directory, model, timeout — plus the three values the
 [step context contract](step-context-contract.md) adds: `step_id`, `effort` and
-`context_mode`. It is `#[non_exhaustive]`, so a later field is an additive
+`context_mode`, the step's `env`, and `agent_binary`, the program of a step that
+names or inherits one. It is `#[non_exhaustive]`, so a later field is an additive
 change rather than a breaking one, and its `Debug` prints the sizes of the
 prompt and system prompt rather than their contents.
 
 The method is **additive**: `execute_agent_step` keeps the signature above, and
 `execute_agent_launch` has a default body that forwards to it. An adapter
 written before the contract compiles and behaves exactly as it did, and simply
-sets none of the contract variables. `CLISubprocessAdapter` overrides the method
+sets none of the contract variables. The default body fails a launch that names a
+program, which such an adapter could not honour. `CLISubprocessAdapter` overrides the method
 and is where the variables are placed on the child environment.
+
+`CLISubprocessAdapter` runs a launch that names a program on a copy of itself
+with that program. What each program needs for its launch stays in the adapter.
+The runner's `stand_ins` module holds the order of the turns: it launches the
+step, and after a usage or rate limit each stand-in once.
 
 ### CLISubprocessAdapter
 
@@ -675,6 +688,7 @@ The `ExecutionListener` trait provides real-time progress callbacks:
 trait ExecutionListener {
     fn on_step_start(&self, step_id: &str, step_type: &str);
     fn on_step_complete(&self, result: &StepResult);
+    fn on_agent_turn(&self, step_id: &str, turn: &AgentTurn);
     fn on_output(&self, step_id: &str, line: &str);
 }
 ```

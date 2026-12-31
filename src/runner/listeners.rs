@@ -3,7 +3,7 @@
 //! Listeners receive callbacks during recipe execution for progress reporting,
 //! logging, or custom integrations.
 
-use crate::models::{StepResult, StepStatus, StepType, diagnostic_identifier};
+use crate::models::{AgentTurn, StepResult, StepStatus, StepType, diagnostic_identifier};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::sync::Mutex;
@@ -21,6 +21,11 @@ pub trait ExecutionListener {
     /// Called when a step finishes (regardless of success/failure).
     fn on_step_complete(&self, result: &StepResult) {
         let _ = result;
+    }
+    /// Called when an agent is launched for a step: once for the step itself,
+    /// and again for each stand-in and each repair of an answer.
+    fn on_agent_turn(&self, step_id: &str, turn: &AgentTurn) {
+        let _ = (step_id, turn);
     }
     /// Called when a step produces output (line by line).
     fn on_output(&self, step_id: &str, line: &str) {
@@ -190,6 +195,14 @@ impl ExecutionListener for FileLogListener {
             "duration_secs": result.duration.map(|d| d.as_secs_f64()).unwrap_or(0.0),
             "ts": Self::timestamp(),
         }));
+    }
+
+    fn on_agent_turn(&self, step_id: &str, turn: &AgentTurn) {
+        let mut event = json!(turn);
+        event["type"] = json!("agent_turn");
+        event["step"] = json!(step_id);
+        event["ts"] = json!(Self::timestamp());
+        self.write_event(&event);
     }
 
     fn on_output(&self, step_id: &str, line: &str) {

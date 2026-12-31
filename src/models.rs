@@ -131,6 +131,24 @@ pub(crate) fn check_launch_value(field: LaunchField, value: &str) -> Result<(), 
     Ok(())
 }
 
+/// The programs a step may name: the agents that amplihack launches.
+///
+/// The program of the whole run (`--agent-binary`) is not held to this list.
+pub const AGENT_BINARIES: &[&str] = &["agy", "amplifier", "claude", "codex", "copilot", "gemini"];
+
+/// Check the rendered program of a step or of a stand-in.
+///
+/// Like [`check_launch_value`], the reason names the field and never the value.
+pub(crate) fn check_agent_binary(value: &str) -> Result<(), String> {
+    if AGENT_BINARIES.contains(&value) {
+        return Ok(());
+    }
+    Err(format!(
+        "'agent_binary' is not one of {}",
+        AGENT_BINARIES.join(", ")
+    ))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StepType {
@@ -252,6 +270,20 @@ pub struct Step {
     /// runner sets itself.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env: HashMap<String, String>,
+    /// The program that runs an agent step, one of [`AGENT_BINARIES`].
+    ///
+    /// Rendered and trimmed as `model` is; absent or empty means the program of
+    /// the run. On a recipe step it is the program of the child run. The name
+    /// is checked when the step is reached, before anything is launched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_binary: Option<String>,
+    /// Who takes an agent step, in order, after a usage or rate limit.
+    ///
+    /// A list of maps with the optional keys `agent_binary`, `model` and
+    /// `effort`, or text that renders to such a list as JSON. Kept as written,
+    /// so that a bad value fails the step that owns it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stand_ins: Option<serde_json::Value>,
 }
 
 /// The prefix every name in a step's `env` map must begin with.
@@ -485,6 +517,41 @@ fn deserialize_duration_secs<'de, D: serde::Deserializer<'de>>(
         .transpose()
 }
 
+/// Why a stand-in took an agent step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitReason {
+    /// The client reported a spent allowance.
+    UsageLimit,
+    /// A rate limit outlasted the short retries.
+    RateLimit,
+}
+
+impl fmt::Display for LimitReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::UsageLimit => "usage limit",
+            Self::RateLimit => "rate limit",
+        })
+    }
+}
+
+/// One launch of an agent for a step.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTurn {
+    /// 0 for the step itself, 1 for its first stand-in.
+    pub entry: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Why this stand-in was taken. Absent on any other turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<LimitReason>,
+}
+
 /// Result of executing a single step.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepResult {
@@ -512,6 +579,21 @@ pub struct StepResult {
     /// The effort this step was launched with, after rendering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The program that ran this agent step. With stand-ins, `agent_binary`,
+    /// `model` and `effort` are those of the entry whose answer was kept, or of
+    /// the last turn when the step failed.
+    ///
+    /// On a recipe step it is the program of the child run, and present only
+    /// when the step names or inherits one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_binary: Option<String>,
+    /// Every agent turn of a step that has stand-ins, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<AgentTurn>,
+    /// The entry whose answer was kept, for a step that has stand-ins. The
+    /// runner gives it to later steps through the context.
+    #[serde(skip)]
+    pub answered_by: Option<usize>,
 }
 
 impl Default for StepResult {
@@ -529,6 +611,9 @@ impl Default for StepResult {
             context_mode: None,
             model: None,
             effort: None,
+            agent_binary: None,
+            turns: Vec::new(),
+            answered_by: None,
         }
     }
 }
@@ -726,6 +811,8 @@ mod tests {
             context_mode: None,
             effort: None,
             env: HashMap::new(),
+            agent_binary: None,
+            stand_ins: None,
         };
         // Explicit type overrides all field-based inference
         assert_eq!(step.effective_type(), StepType::Bash);
@@ -759,6 +846,8 @@ mod tests {
             context_mode: None,
             effort: None,
             env: HashMap::new(),
+            agent_binary: None,
+            stand_ins: None,
         };
         assert_eq!(step.effective_type(), StepType::Recipe);
     }
@@ -791,6 +880,8 @@ mod tests {
             context_mode: None,
             effort: None,
             env: HashMap::new(),
+            agent_binary: None,
+            stand_ins: None,
         };
         assert_eq!(step.effective_type(), StepType::Agent);
     }
@@ -823,6 +914,8 @@ mod tests {
             context_mode: None,
             effort: None,
             env: HashMap::new(),
+            agent_binary: None,
+            stand_ins: None,
         };
         assert_eq!(step.effective_type(), StepType::Agent);
     }
@@ -855,6 +948,8 @@ mod tests {
             context_mode: None,
             effort: None,
             env: HashMap::new(),
+            agent_binary: None,
+            stand_ins: None,
         };
         // command + prompt → Bash (prompt alone would be Agent, but command presence wins)
         assert_eq!(step.effective_type(), StepType::Bash);
@@ -888,6 +983,8 @@ mod tests {
             context_mode: None,
             effort: None,
             env: HashMap::new(),
+            agent_binary: None,
+            stand_ins: None,
         };
         assert_eq!(step.effective_type(), StepType::Bash);
     }

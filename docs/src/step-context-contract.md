@@ -203,6 +203,8 @@ same moment, and they do not all fail the same thing.
 | `context_mode` | Must be exactly `minimal`, and only on an agent step. | At parse, beside the existing non-empty-id and duplicate-id checks: the recipe is rejected and none of its steps run. |
 | `model` | Rendered, trimmed, empty treated as absent. No leading `-`, no whitespace, no control or format character, at most 256 bytes. | At parse, where the recipe writes the value out in full, after trimming: the recipe is rejected and none of its steps run. The same check runs again at resolution, when the step is about to launch; for a value holding a template placeholder that is the only check it gets, and a failure there fails the step with earlier steps already run. |
 | `effort` | Rendered, trimmed, empty treated as absent. No control or format characters, at most 256 bytes. | As for `model`. |
+| `agent_binary` | Rendered, trimmed, empty treated as absent. One of the programs that amplihack launches. | At resolution only: the step fails before anything is launched. |
+| `stand_ins` | On an agent step only. A list of maps whose values pass the checks of `agent_binary`, `model` and `effort`. | On another step type, at parse. Its content at resolution, before the first launch. |
 
 Nothing beyond shape is checked. The runner does not know whether a model
 exists, whether the harness supports it, whether a tier word is current, or
@@ -394,14 +396,36 @@ be templated from context that may carry a secret.
 
 ## Step records
 
-A step's record gains three optional fields, written for agent launches only and
-omitted entirely when they do not apply:
+A step's record has these optional fields. They are written for agent launches only
+and omitted entirely when they do not apply:
 
 | Field | Written when |
 |-------|--------------|
 | `context_mode` | The step declared `minimal` (only an agent step may). |
 | `model` | A non-empty rendered model resolved, and the step is not a bash step. |
 | `effort` | A non-empty rendered effort resolved, and the step is not a bash step. |
+| `agent_binary` | An agent was launched for the step. On a recipe step, when the step names or inherits a program. |
+| `turns` | The step has [stand-ins](yaml-format.md#stand-ins-for-a-step-stand_ins) and an agent was launched. |
+
+Each item of `turns` is one agent launch, in order, a repair of an answer
+included. It has `entry` (`0` for the step itself, `1` for its first stand-in),
+`agent_binary`, `model` and `effort`. A stand-in that took the step after a limit
+also has `reason`, which is `usage_limit` or `rate_limit`. For such a step,
+`agent_binary`, `model` and `effort` of the record are those of the entry whose
+answer was kept, or of the last turn when the step failed:
+
+```json
+{
+  "step_id": "review",
+  "status": "completed",
+  "agent_binary": "copilot",
+  "model": "gpt-5",
+  "turns": [
+    {"entry": 0, "agent_binary": "claude", "model": "opus"},
+    {"entry": 1, "agent_binary": "copilot", "model": "gpt-5", "reason": "usage_limit"}
+  ]
+}
+```
 
 The recorded values are the **effective, rendered** ones — the launch the step
 resolved, not the template the recipe wrote. They are written for both
@@ -422,8 +446,8 @@ have run on a different model.
 
 ### Where a record is observed
 
-The record is one structure, `StepResult`, serialised to three places. The three
-new fields appear in all of them, under the same conditions:
+The record is one structure, `StepResult`, serialised to three places. These
+fields appear in all of them, under the same conditions:
 
 | Surface | Shape |
 |---------|-------|
@@ -445,15 +469,13 @@ adapter's final attempt, inside the adapter. The record does not show that
 override. Reading the records tells you what each step was launched with, not
 what every attempt used.
 
-Because the fields are omitted when absent, the record of a bash step, or of a
-step of any type that declares none of the three, is byte-identical to the
-record the same step produced before this feature existed. An agent step that
-already declares `model:` gains one key.
+Because the fields are omitted when absent, a bash step's record holds none of
+them, and an agent step that declares nothing carries `agent_binary` alone.
 
-A bash step records none of the three even when it declares them. It is the one
+A bash step records none of them even when it declares them. It is the one
 step type that can never launch an agent, so there is no launch to describe;
-`model:` and `effort:` on a bash step remain the inert, unread fields they were
-before this feature existed, and are not validated either.
+`model:`, `effort:` and `agent_binary:` on a bash step are inert, unread fields,
+and are not validated either.
 
 A **recipe step** does record the values it resolved, whether or not anything
 was launched with them. A sub-recipe's steps resolve their own launches; the
@@ -465,13 +487,13 @@ that a process was started with them.
 ### Adding a field to a step invalidates its stored progress
 
 Recovery fingerprints the serialised step definition to decide whether a stored
-record still describes the step in front of it. `context_mode` and `effort` are
-part of that definition, so adding, changing or removing either on a step
-changes its fingerprint: on the next resume the stored record no longer matches
+record still describes the step in front of it. `context_mode`, `effort`,
+`agent_binary` and `stand_ins` are part of that definition, so adding, changing or
+removing one on a step changes its fingerprint: on the next resume the stored record no longer matches
 and the step re-executes. Make these edits between runs, not between a failure
 and its resume.
 
-A step that declares neither field serialises exactly as it did before, so every
+A step that declares none of these fields serialises exactly as it did before, so every
 recovery record stored by an earlier build stays valid.
 
 ## Rules for launcher authors

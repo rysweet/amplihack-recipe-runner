@@ -6,6 +6,7 @@
 pub mod audit;
 pub mod json_parser;
 pub mod listeners;
+mod stand_ins;
 pub mod sub_recipe_paths;
 mod terminal;
 use terminal::{ParallelOutcome, TerminalFailure, TerminalState};
@@ -19,13 +20,14 @@ use crate::agent_resolver::{AgentResolveError, AgentResolver};
 use crate::context::RecipeContext;
 use crate::discovery;
 use crate::models::{
-    LaunchField, Recipe, RecipeResult, Step, StepContextMode, StepExecutionError, StepResult,
-    StepStatus, StepType, check_launch_value, diagnostic_identifier,
+    AgentTurn, LaunchField, Recipe, RecipeResult, Step, StepContextMode, StepExecutionError,
+    StepResult, StepStatus, StepType, check_agent_binary, check_launch_value,
+    diagnostic_identifier,
 };
 use crate::parser::{RecipeParser, resolve_extends};
 use log::{error, info, warn};
 use serde_json::Value;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -50,8 +52,12 @@ pub const MAX_STEP_OUTPUT_BYTES: usize = 10_000_000;
 /// launcher's own default in place rather than produce `--model ""`.
 #[derive(Clone, Debug, Default)]
 struct ResolvedLaunch {
-    model: Option<String>,
-    effort: Option<String>,
+    /// The program, model and effort of the step itself. The program is absent
+    /// when the step neither names nor inherits one.
+    step: AgentTurn,
+    /// Who takes the step next after a limit. Empty for any step that is not
+    /// an agent step.
+    stand_ins: Vec<AgentTurn>,
     context_mode: Option<StepContextMode>,
     /// The step's `env` map (#228), as written and never rendered. Empty for
     /// any step that is not an agent step, which does not pass it on.
@@ -70,7 +76,9 @@ fn render_launch_value(raw: Option<&str>, ctx: &RecipeContext) -> Option<String>
 }
 
 impl ResolvedLaunch {
-    /// Resolve a step's model, effort and context mode against `ctx`.
+    /// Resolve a step's program, model, effort, context mode and stand-ins
+    /// against `ctx`. `inherited` is the program that a parent recipe step
+    /// named; the step takes it when it names none.
     ///
     /// Fails the step when a rendered value could not reach an argument vector
     /// or an environment safely. The rules themselves live in
@@ -80,7 +88,16 @@ impl ResolvedLaunch {
     /// id is already in `StepExecutionError`'s `Display`. It never echoes the
     /// rejected value, which can carry a secret or a terminal escape sequence
     /// into stderr, the recorded step error and a CI log.
-    fn resolve(step: &Step, ctx: &RecipeContext) -> Result<Self, StepExecutionError> {
+    fn resolve(
+        step: &Step,
+        ctx: &RecipeContext,
+        inherited: Option<&str>,
+    ) -> Result<Self, StepExecutionError> {
+        let is_agent = step.effective_type() == StepType::Agent;
+        let failure = |message: String| StepExecutionError {
+            step_id: step.id.clone(),
+            message,
+        };
         // Render, trim, then check. `check_launch_value` reports against the
         // quoted field name, so prefixing `rendered` names the value the rules
         // actually saw rather than the one the recipe wrote.
@@ -88,20 +105,33 @@ impl ResolvedLaunch {
             |field: LaunchField, raw: Option<&str>| -> Result<Option<String>, StepExecutionError> {
                 let value = render_launch_value(raw, ctx);
                 if let Some(v) = value.as_deref() {
-                    check_launch_value(field, v).map_err(|reason| StepExecutionError {
-                        step_id: step.id.clone(),
-                        message: format!("rendered {reason}"),
-                    })?;
+                    check_launch_value(field, v)
+                        .map_err(|reason| failure(format!("rendered {reason}")))?;
                 }
                 Ok(value)
             };
 
         let model = checked(LaunchField::Model, step.model.as_deref())?;
         let effort = checked(LaunchField::Effort, step.effort.as_deref())?;
-
-        Ok(Self {
+        let named = render_launch_value(step.agent_binary.as_deref(), ctx);
+        if let Some(name) = named.as_deref() {
+            check_agent_binary(name).map_err(|reason| failure(format!("rendered {reason}")))?;
+        }
+        let own = AgentTurn {
+            agent_binary: named.or_else(|| inherited.map(str::to_string)),
             model,
             effort,
+            ..Default::default()
+        };
+        let stand_ins = if is_agent {
+            stand_ins::resolve(step.stand_ins.as_ref(), ctx, &own).map_err(failure)?
+        } else {
+            Vec::new()
+        };
+
+        Ok(Self {
+            step: own,
+            stand_ins,
             // `and_then` rather than a rejection: the parser already refused
             // anything that is not `minimal`, so the only direction this can
             // fall is losing a declared `minimal` and starting the agent
@@ -110,7 +140,7 @@ impl ResolvedLaunch {
                 .context_mode
                 .as_deref()
                 .and_then(StepContextMode::parse),
-            env: if step.effective_type() == StepType::Agent {
+            env: if is_agent {
                 step.env.clone()
             } else {
                 HashMap::new()
@@ -136,14 +166,65 @@ impl ResolvedLaunch {
             system_prompt: None,
             mode: None,
             working_dir: working_dir.to_string(),
-            model: self.model.clone(),
-            effort: self.effort.clone(),
+            model: self.step.model.clone(),
+            effort: self.step.effort.clone(),
             context_mode,
             step_id: step_id.to_string(),
             timeout: None,
             env: self.env.clone(),
+            agent_binary: self.step.agent_binary.clone(),
         }
     }
+}
+
+/// Store a step's output under its `output` name. When the step has stand-ins,
+/// `<output>_answered_by` tells later steps which entry gave the answer. Another
+/// step that takes the same `output` name sets an earlier entry to null: null,
+/// unlike a removed key, also reaches the parent of a child recipe.
+fn store_output(ctx: &mut RecipeContext, step: &Step, result: &StepResult) {
+    let Some(key) = &step.output else {
+        return;
+    };
+    let value = serde_json::from_str(&result.output)
+        .unwrap_or_else(|_| Value::String(result.output.clone()));
+    ctx.set(key, value);
+    let answered_by_key = format!("{key}_answered_by");
+    if let Some(entry) = result.answered_by {
+        let answered_by = serde_json::json!({
+            "entry": entry,
+            "agent_binary": result.agent_binary,
+            "model": result.model,
+            "effort": result.effort,
+        });
+        ctx.set(&answered_by_key, answered_by);
+    } else if ctx
+        .data()
+        .get(&answered_by_key)
+        .is_some_and(is_answering_entry)
+    {
+        ctx.set(&answered_by_key, Value::Null);
+    }
+}
+
+/// Whether `value` is an entry that [`store_output`] wrote, and not a variable
+/// of the recipe that has the same name.
+fn is_answering_entry(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.len() == 4
+            && ["entry", "agent_binary", "model", "effort"]
+                .iter()
+                .all(|key| map.contains_key(*key))
+    })
+}
+
+/// The variables of a bash step or hook. `program` is the one that a parent
+/// recipe step named, so that a nested run in the script resolves the same one.
+fn bash_env(ctx: &RecipeContext, program: Option<&str>) -> HashMap<String, String> {
+    let mut env = ctx.shell_env_for_step();
+    if let Some(program) = program {
+        env.insert("AMPLIHACK_AGENT_BINARY".to_string(), program.to_string());
+    }
+    env
 }
 
 /// A failed bash stdout artifact or retention problem from this invocation.
@@ -183,6 +264,9 @@ pub struct RecipeRunner<A: Adapter> {
     terminal: TerminalState,
     diagnostic_artifacts: Mutex<Vec<DiagnosticArtifact>>,
     depth: Cell<u32>,
+    /// The program that a parent recipe step named for the recipe that is
+    /// running now. Absent means the adapter's own program.
+    program: RefCell<Option<String>>,
     total_steps: Cell<u32>,
     max_depth: Cell<u32>,
     max_total_steps: Cell<u32>,
@@ -210,9 +294,9 @@ pub struct RecipeRunner<A: Adapter> {
     #[cfg(unix)]
     recovery_settings: String,
     #[cfg(unix)]
-    invocation_path: std::cell::RefCell<String>,
+    invocation_path: RefCell<String>,
     #[cfg(unix)]
-    recovery_source: std::cell::RefCell<Option<PathBuf>>,
+    recovery_source: RefCell<Option<PathBuf>>,
 }
 
 impl<A: Adapter> RecipeRunner<A> {
@@ -227,6 +311,7 @@ impl<A: Adapter> RecipeRunner<A> {
             terminal: TerminalState::default(),
             diagnostic_artifacts: Mutex::new(Vec::new()),
             depth: Cell::new(0),
+            program: RefCell::new(None),
             total_steps: Cell::new(0),
             max_depth: Cell::new(DEFAULT_MAX_DEPTH),
             max_total_steps: Cell::new(200),
@@ -245,9 +330,9 @@ impl<A: Adapter> RecipeRunner<A> {
             #[cfg(unix)]
             recovery_settings: String::new(),
             #[cfg(unix)]
-            invocation_path: std::cell::RefCell::new(String::new()),
+            invocation_path: RefCell::new(String::new()),
             #[cfg(unix)]
-            recovery_source: std::cell::RefCell::new(None),
+            recovery_source: RefCell::new(None),
         }
     }
 
@@ -637,12 +722,8 @@ impl<A: Adapter> RecipeRunner<A> {
                     let failed = result.status == StepStatus::Failed;
                     self.listener.on_step_complete(&result);
 
-                    if !failed && let Some(ref output_key) = gs.output {
-                        let value = match serde_json::from_str(&result.output) {
-                            Ok(v) => v,
-                            Err(_) => Value::String(result.output.clone()),
-                        };
-                        ctx.set(output_key, value);
+                    if !failed {
+                        store_output(&mut ctx, gs, &result);
                     }
 
                     if self.terminal.is_terminal() || audit_failed || (failed && !gs.is_nonfatal())
@@ -885,6 +966,12 @@ impl<A: Adapter> RecipeRunner<A> {
             self.max_total_steps.get(),
             self.adapter.name(),
         ))?;
+        // Only a step that a parent's program reaches depends on it, so that
+        // other records, and all records of recipes without one, stay valid.
+        let settings = match self.inherited_program_used(recipe, step, ctx) {
+            Some(program) => crate::recovery::model::fingerprint(&(settings, program))?,
+            None => settings,
+        };
         let mut probe = crate::recovery::replay::probe(
             recipe,
             step,
@@ -903,6 +990,25 @@ impl<A: Adapter> RecipeRunner<A> {
             );
         }
         Ok(Some(probe))
+    }
+    /// The program inherited from a parent recipe step, when it differs from
+    /// the run's and a process of this step is started with it: a bash step, a
+    /// hook, or an agent or child recipe that names no program itself.
+    #[cfg(unix)]
+    fn inherited_program_used(
+        &self,
+        recipe: &Recipe,
+        step: &Step,
+        ctx: &RecipeContext,
+    ) -> Option<String> {
+        let inherited = self.program.borrow().clone()?;
+        let hooks = &recipe.hooks;
+        let used = step.effective_type() == StepType::Bash
+            || hooks.pre_step.is_some()
+            || hooks.post_step.is_some()
+            || hooks.on_error.is_some()
+            || render_launch_value(step.agent_binary.as_deref(), ctx).is_none();
+        (used && self.adapter.agent_binary() != Some(&inherited)).then_some(inherited)
     }
     #[cfg(unix)]
     fn recovery_coverage(&self, path: &Path, depth: u32) -> anyhow::Result<Value> {
@@ -1021,13 +1127,9 @@ impl<A: Adapter> RecipeRunner<A> {
             self.terminal.apply(&mut result);
             self.audit_entry_failed(audit, &mut result);
             let mut after = base.clone();
-            if result.status != StepStatus::Failed
-                && let Some(key) = &step.output
-            {
-                let value = serde_json::from_str(&result.output)
-                    .unwrap_or_else(|_| Value::String(result.output.clone()));
-                after.set(key, value.clone());
-                ctx.set(key, value);
+            if result.status != StepStatus::Failed {
+                store_output(&mut after, step, &result);
+                store_output(ctx, step, &result);
             }
             if matches!(result.status, StepStatus::Completed | StepStatus::Skipped)
                 && let Err(e) = crate::recovery::replay::finalize(
@@ -1097,7 +1199,7 @@ impl<A: Adapter> RecipeRunner<A> {
                 return true;
             }
             let rendered = ctx.render_shell(cmd);
-            let env_vars = ctx.shell_env_for_step();
+            let env_vars = bash_env(ctx, self.program.borrow().as_deref());
             info!(
                 "Running {} hook for step '{}'",
                 hook_name,
@@ -1242,7 +1344,7 @@ impl<A: Adapter> RecipeRunner<A> {
         let launch = if step.effective_type() == StepType::Bash {
             ResolvedLaunch::default()
         } else {
-            match ResolvedLaunch::resolve(step, ctx) {
+            match ResolvedLaunch::resolve(step, ctx, self.program.borrow().as_deref()) {
                 Ok(launch) => launch,
                 Err(e) => {
                     error!("{}", e);
@@ -1257,30 +1359,55 @@ impl<A: Adapter> RecipeRunner<A> {
                 }
             }
         };
-        // The three launch facts as they are written to this step's record.
-        let recorded_context_mode = launch.context_mode.map(|m| m.as_str().to_string());
-        let recorded_model = launch.model.clone();
-        let recorded_effort = launch.effort.clone();
+        let mut turns = Vec::new();
+        // The record of a step that got this far. It names the turn whose
+        // answer was `kept` or, for a failed step, the last turn.
+        let record = |turns: &[AgentTurn], kept: Option<usize>, status, output, error| {
+            let turn = match kept {
+                Some(index) => turns.get(index),
+                None => turns.last(),
+            };
+            let has_stand_ins = !launch.stand_ins.is_empty();
+            let launched = turn.unwrap_or(&launch.step);
+            // An agent step names its program only once it has launched one. A
+            // recipe step has no turns; its program is that of the child run.
+            let names_program = turn.is_some() || step.effective_type() == StepType::Recipe;
+            StepResult {
+                step_id: step.id.clone(),
+                status,
+                output,
+                error,
+                duration: Some(step_start.elapsed()),
+                context_mode: launch.context_mode.map(|m| m.as_str().to_string()),
+                model: launched.model.clone(),
+                effort: launched.effort.clone(),
+                agent_binary: launched.agent_binary.clone().filter(|_| names_program),
+                turns: if has_stand_ins {
+                    turns.to_vec()
+                } else {
+                    Vec::new()
+                },
+                answered_by: kept
+                    .and(turn)
+                    .filter(|_| has_stand_ins)
+                    .map(|turn| turn.entry),
+            }
+        };
+        let failed = |turns: &[AgentTurn], error| {
+            record(turns, None, StepStatus::Failed, String::new(), error)
+        };
 
         // Execute the step
-        let output = match self.dispatch_step(step, ctx, &launch) {
+        let output = match self.dispatch_step(step, ctx, &launch, &mut turns) {
             Ok(o) => {
                 if o.len() > MAX_STEP_OUTPUT_BYTES
                     && self.adapter.name() == "codex"
                     && step.effective_type() == StepType::Agent
                 {
-                    return StepResult {
-                        step_id: step.id.clone(),
-                        status: StepStatus::Failed,
-                        output: String::new(),
-                        error: format!(
-                            "Codex final output exceeds {MAX_STEP_OUTPUT_BYTES}-byte limit"
-                        ),
-                        duration: Some(step_start.elapsed()),
-                        context_mode: recorded_context_mode,
-                        model: recorded_model,
-                        effort: recorded_effort,
-                    };
+                    return failed(
+                        &turns,
+                        format!("Codex final output exceeds {MAX_STEP_OUTPUT_BYTES}-byte limit"),
+                    );
                 }
                 if o.len() > MAX_STEP_OUTPUT_BYTES {
                     warn!(
@@ -1303,32 +1430,16 @@ impl<A: Adapter> RecipeRunner<A> {
                     e.to_string()
                 };
                 error!("{}", diagnostic);
-                return StepResult {
-                    step_id: step.id.clone(),
-                    status: StepStatus::Failed,
-                    output: String::new(),
-                    error: diagnostic,
-                    duration: Some(step_start.elapsed()),
-                    context_mode: recorded_context_mode,
-                    model: recorded_model,
-                    effort: recorded_effort,
-                };
+                return failed(&turns, diagnostic);
             }
         };
 
         // A worker may publish terminality during this admitted primary call.
         if let Some(error) = self.terminal.diagnostic() {
-            return StepResult {
-                step_id: step.id.clone(),
-                status: StepStatus::Failed,
-                output: String::new(),
-                error,
-                duration: Some(step_start.elapsed()),
-                context_mode: recorded_context_mode,
-                model: recorded_model,
-                effort: recorded_effort,
-            };
+            return failed(&turns, error);
         }
+        // The last turn answered. A step that launched no agent has none.
+        let mut kept = turns.len().checked_sub(1);
 
         // Parse JSON if requested — retry once on failure.
         // When parse_json fails, respect continue_on_error: if set, complete
@@ -1346,33 +1457,25 @@ impl<A: Adapter> RecipeRunner<A> {
                         "Step '{}': parse_json failed on first attempt. Retrying with JSON reminder.",
                         diagnostic_identifier(&step.id)
                     );
-                    let retry_result =
-                        self.retry_for_json(step, ctx, &launch)
-                            .and_then(|retry_output| {
-                                parse_json_output(&retry_output, &step.id).map(|parsed| {
-                                    info!(
-                                        "Step '{}': parse_json succeeded on retry.",
-                                        diagnostic_identifier(&step.id)
-                                    );
-                                    serde_json::to_string(&parsed).unwrap_or(retry_output)
-                                })
-                            });
+                    let retry_result = self
+                        .retry_for_json(step, ctx, &launch, &mut turns)
+                        .and_then(|retry_output| {
+                            parse_json_output(&retry_output, &step.id).map(|parsed| {
+                                info!(
+                                    "Step '{}': parse_json succeeded on retry.",
+                                    diagnostic_identifier(&step.id)
+                                );
+                                serde_json::to_string(&parsed).unwrap_or(retry_output)
+                            })
+                        });
 
                     if let Some(diagnostic) = self.terminal.diagnostic().as_ref() {
-                        return StepResult {
-                            step_id: step.id.clone(),
-                            status: StepStatus::Failed,
-                            output: String::new(),
-                            error: diagnostic.clone(),
-                            duration: Some(step_start.elapsed()),
-                            context_mode: recorded_context_mode,
-                            model: recorded_model,
-                            effort: recorded_effort,
-                        };
+                        return failed(&turns, diagnostic.clone());
                     }
 
                     match retry_result {
                         Some(parsed_output) => {
+                            kept = turns.len().checked_sub(1);
                             (parsed_output, StepStatus::Completed, String::new())
                         }
                         None => {
@@ -1401,15 +1504,14 @@ impl<A: Adapter> RecipeRunner<A> {
             (output, StepStatus::Completed, String::new())
         };
 
+        if step_status == StepStatus::Failed {
+            kept = None;
+        }
+        let mut result = record(&turns, kept, step_status, final_output, step_error);
+
         // Store output in context (only if step didn't fail; degraded steps store raw output)
-        if step_status != StepStatus::Failed
-            && let Some(ref output_key) = step.output
-        {
-            let value = match serde_json::from_str(&final_output) {
-                Ok(v) => v,
-                Err(_) => Value::String(final_output.clone()),
-            };
-            ctx.set(output_key, value);
+        if result.status != StepStatus::Failed {
+            store_output(ctx, step, &result);
         }
 
         // Auto-stage git changes after agent steps
@@ -1417,16 +1519,8 @@ impl<A: Adapter> RecipeRunner<A> {
             self.maybe_auto_stage(step);
         }
 
-        StepResult {
-            step_id: step.id.clone(),
-            status: step_status,
-            output: final_output,
-            error: step_error,
-            duration: Some(step_start.elapsed()),
-            context_mode: recorded_context_mode,
-            model: recorded_model,
-            effort: recorded_effort,
-        }
+        result.duration = Some(step_start.elapsed());
+        result
     }
 
     fn dispatch_step(
@@ -1434,6 +1528,7 @@ impl<A: Adapter> RecipeRunner<A> {
         step: &Step,
         ctx: &mut RecipeContext,
         launch: &ResolvedLaunch,
+        turns: &mut Vec<AgentTurn>,
     ) -> Result<String, StepExecutionError> {
         log::debug!(
             "dispatch_step: step='{}', type={:?}",
@@ -1456,7 +1551,7 @@ impl<A: Adapter> RecipeRunner<A> {
             StepType::Recipe => self.execute_sub_recipe(step, ctx, launch),
             StepType::Bash => {
                 let rendered = ctx.render_shell(step.command.as_deref().unwrap_or(""));
-                let env_vars = ctx.shell_env_for_step();
+                let env_vars = bash_env(ctx, self.program.borrow().as_deref());
                 self.adapter
                     .execute_bash_step(&rendered, working_dir, step.timeout, &env_vars)
                     .map(|output| output.trim_end().to_string())
@@ -1498,26 +1593,22 @@ impl<A: Adapter> RecipeRunner<A> {
                     }
                 }
 
-                self.adapter
-                    .execute_agent_launch(&AgentLaunch {
-                        prompt: rendered_prompt,
-                        agent_name: agent_name.map(str::to_string),
-                        system_prompt: agent_system_prompt,
-                        mode: step.mode.clone(),
-                        working_dir: working_dir.to_string(),
-                        model: launch.model.clone(),
-                        effort: launch.effort.clone(),
-                        context_mode: launch.context_mode,
+                let agent_launch = AgentLaunch {
+                    agent_name: agent_name.map(str::to_string),
+                    system_prompt: agent_system_prompt,
+                    mode: step.mode.clone(),
+                    timeout: step.timeout,
+                    ..launch.agent_launch(
+                        &step.id,
+                        rendered_prompt,
+                        working_dir,
+                        launch.context_mode,
+                    )
+                };
+                self.run_agent(launch, agent_launch, turns)
+                    .map_err(|e| StepExecutionError {
                         step_id: step.id.clone(),
-                        timeout: step.timeout,
-                        env: launch.env.clone(),
-                    })
-                    .map_err(|e| {
-                        self.terminal.observe(&e);
-                        StepExecutionError {
-                            step_id: step.id.clone(),
-                            message: format!("agent step failed: {:#}", e),
-                        }
+                        message: format!("agent step failed: {:#}", e),
                     })
             }
         }
@@ -1634,7 +1725,10 @@ impl<A: Adapter> RecipeRunner<A> {
             *self.invocation_path.borrow_mut() =
                 format!("{}/{}/{}", previous_path, step.id, sub_recipe.name);
         }
+        // The child run has the step's program: its own, or the one it inherits.
+        let previous_program = self.program.replace(launch.step.agent_binary.clone());
         let sub_result = self.execute_with_depth(&sub_recipe, Some(merged));
+        self.program.replace(previous_program);
         #[cfg(unix)]
         {
             *self.invocation_path.borrow_mut() = previous_path;
@@ -1654,23 +1748,19 @@ impl<A: Adapter> RecipeRunner<A> {
                 );
 
                 // The recovery call works on the step's behalf, so it keeps the
-                // step's rendered model and effort rather than falling back to
-                // the launcher default.
+                // step's rendered program, model and effort rather than falling
+                // back to the launcher default.
                 //
                 // It is never started lightweight: it has to reason about a
                 // failure it was not given the context for. Passing `None`
                 // here says so at the launch, rather than leaving it to the
                 // parse-time rule that a recipe step cannot declare a context
                 // mode at all.
-                let recovery = self.adapter.execute_agent_launch(&launch.agent_launch(
-                    &step.id,
-                    recovery_prompt,
-                    working_dir,
-                    None,
-                ));
-                if let Err(ref error) = recovery {
-                    self.terminal.observe(error);
-                }
+                let recovery = self.run_agent(
+                    launch,
+                    launch.agent_launch(&step.id, recovery_prompt, working_dir, None),
+                    &mut Vec::new(),
+                );
                 match recovery {
                     Ok(output)
                         if !self.terminal.is_terminal()
@@ -1906,6 +1996,7 @@ impl<A: Adapter> RecipeRunner<A> {
         step: &Step,
         ctx: &mut RecipeContext,
         launch: &ResolvedLaunch,
+        turns: &mut Vec<AgentTurn>,
     ) -> Option<String> {
         log::debug!("retry_for_json: step='{}'", diagnostic_identifier(&step.id));
         if self.terminal.is_terminal() || step.effective_type() != StepType::Agent {
@@ -1923,23 +2014,27 @@ impl<A: Adapter> RecipeRunner<A> {
         let result = if self.adapter.name() == "codex" {
             let mut repair_step = step.clone();
             repair_step.prompt = Some(retry_prompt);
-            self.dispatch_step(&repair_step, ctx, launch)
+            self.dispatch_step(&repair_step, ctx, launch, turns)
                 .map_err(anyhow::Error::new)
         } else {
             // The repair call is the same step's work, so it inherits the
             // step's whole declaration — model, effort and context mode — as
             // the Codex path above does by re-dispatching a copy of the step.
-            self.adapter.execute_agent_launch(&launch.agent_launch(
-                &step.id,
-                ctx.render(&retry_prompt),
-                step.working_dir.as_deref().unwrap_or(&self.working_dir),
-                launch.context_mode,
-            ))
+            // It starts with the entry that gave the answer.
+            self.run_agent(
+                launch,
+                launch.agent_launch(
+                    &step.id,
+                    ctx.render(&retry_prompt),
+                    step.working_dir.as_deref().unwrap_or(&self.working_dir),
+                    launch.context_mode,
+                ),
+                turns,
+            )
         };
         match result {
             Ok(output) => Some(output),
             Err(e) => {
-                self.terminal.observe(&e);
                 warn!(
                     "Retry for step '{}' failed: {}",
                     diagnostic_identifier(&step.id),
@@ -2004,6 +2099,8 @@ impl<A: Adapter> RecipeRunner<A> {
         }
         let terminal = &self.terminal;
         let diagnostics = &self.diagnostic_artifacts;
+        let program = self.program.borrow().clone();
+        let program = program.as_deref();
 
         std::thread::scope(|s| {
             let mut handles = Vec::new();
@@ -2046,6 +2143,7 @@ impl<A: Adapter> RecipeRunner<A> {
                             adapter,
                             default_wd,
                             dry_run,
+                            program,
                             terminal,
                             diagnostics,
                         )
@@ -2110,12 +2208,14 @@ impl<A: Adapter> RecipeRunner<A> {
     }
 
     /// Execute a single bash step in a parallel context without `&mut RecipeContext`.
+    #[allow(clippy::too_many_arguments)]
     fn execute_bash_step_parallel(
         step: &Step,
         ctx: &RecipeContext,
         adapter: &A,
         default_working_dir: &str,
         dry_run: bool,
+        program: Option<&str>,
         terminal: &TerminalState,
         diagnostics: &Mutex<Vec<DiagnosticArtifact>>,
     ) -> ParallelOutcome {
@@ -2167,7 +2267,7 @@ impl<A: Adapter> RecipeRunner<A> {
         }
 
         let rendered = ctx.render_shell(step.command.as_deref().unwrap_or(""));
-        let env_vars = ctx.shell_env_for_step();
+        let env_vars = bash_env(ctx, program);
         let working_dir = step.working_dir.as_deref().unwrap_or(default_working_dir);
 
         let mut failure = None;
@@ -2607,6 +2707,7 @@ mod tests {
             &adapter,
             ".",
             false,
+            None,
             &TerminalState::default(),
             &Mutex::new(Vec::new()),
         );

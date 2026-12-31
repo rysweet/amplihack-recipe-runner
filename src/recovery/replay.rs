@@ -184,10 +184,5 @@ pub fn usage_limit(result: &crate::models::RecipeResult) -> bool {
             .step_results
             .iter()
             .filter(|s| s.status == crate::models::StepStatus::Failed)
-            .any(|s| {
-                let text = s.error.to_lowercase();
-                text.contains("you've hit your session limit")
-                    || text.contains("you've hit your limit")
-                    || text.contains("you've reached your usage limit")
-            })
+            .any(|s| crate::adapters::mentions_usage_limit(&s.error))
 }
