@@ -1,0 +1,905 @@
+//! A step that sends the run back to an earlier step (`return_to`).
+//!
+//! Every test but the last runs the built binary with small bash steps, which
+//! note what they do in the file `$EVENTS`. No test waits or reads a clock.
+//!
+//! Reference: `docs/src/yaml-format.md#going-back-to-an-earlier-step-return_to`.
+#![cfg(unix)]
+
+use recipe_runner_rs::{
+    adapters::cli_subprocess::CLISubprocessAdapter,
+    models::RecipeCheckpoint,
+    parser::RecipeParser,
+    recovery::{admission::Admission, private_fs::Directory},
+    runner::RecipeRunner,
+};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::process::Command;
+
+struct Host {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+}
+
+struct Run {
+    code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    /// The events of the run's log.
+    log: Vec<Value>,
+}
+
+impl Run {
+    fn result(&self) -> Value {
+        serde_json::from_str(&self.stdout)
+            .unwrap_or_else(|e| panic!("{e}: {}{}", self.stdout, self.stderr))
+    }
+
+    /// The id and status of every step result, in order.
+    fn steps(&self) -> Vec<String> {
+        self.result()["step_results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                format!(
+                    "{} {}",
+                    s["step_id"].as_str().unwrap(),
+                    s["status"].as_str().unwrap()
+                )
+            })
+            .collect()
+    }
+
+    /// The returns that the log names: from, to and the pass that begins.
+    fn returns(&self) -> Vec<Value> {
+        self.log
+            .iter()
+            .filter(|event| event["type"] == "return")
+            .map(|event| json!([event["from"], event["to"], event["pass"]]))
+            .collect()
+    }
+}
+
+impl Host {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for dir in ["work", "tmp", "state"] {
+            Directory::open(&root.join(dir), true).unwrap();
+        }
+        Self { _tmp: tmp, root }
+    }
+
+    /// Another recipe, which a recipe step or `extends` can name.
+    fn recipe(&self, name: &str, text: &str) {
+        std::fs::write(self.root.join(format!("work/{name}.yaml")), text).unwrap();
+    }
+
+    /// While the flag exists, a step that tests for it meets a usage limit.
+    fn flag(&self, name: &str, set: bool) {
+        let path = self.root.join(name);
+        if set {
+            std::fs::write(path, "").unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    fn run(&self, recipe: &str, args: &[&str]) -> Run {
+        self.recipe("main", recipe);
+        for entry in std::fs::read_dir(self.root.join("tmp")).unwrap() {
+            let _ = std::fs::remove_file(entry.unwrap().path());
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_recipe-runner-rs"))
+            .arg(self.root.join("work/main.yaml"))
+            .args(["--progress", "--no-auto-stage"])
+            .args(["-R".as_ref(), self.root.join("work").as_os_str()])
+            .args(args)
+            .current_dir(self.root.join("work"))
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap())
+            .env("HOME", &self.root)
+            .env("TMPDIR", self.root.join("tmp"))
+            .env("EVENTS", self.root.join("events"))
+            .env("FLAGS", &self.root)
+            .env("RECIPE_RUNNER_NO_UPDATE_CHECK", "1")
+            .output()
+            .unwrap();
+        let log = std::fs::read_dir(self.root.join("tmp"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "log"))
+            .flat_map(|path| {
+                std::fs::read_to_string(path)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str(line).ok())
+                    .collect::<Vec<Value>>()
+            })
+            .collect();
+        Run {
+            code: out.status.code(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            log,
+        }
+    }
+
+    fn json(&self, recipe: &str) -> Run {
+        self.run(recipe, &["--output-format", "json"])
+    }
+
+    /// One attempt of a run with durable recovery.
+    fn attempt(&self, id: &str, recipe: &str) -> Run {
+        let dir = self.root.join("state/runs").join(id);
+        Directory::open(&dir, true).unwrap();
+        let admission = Admission::begin(
+            &self.root.join("state"),
+            &dir,
+            Some("repo/issue/recipe"),
+            false,
+            "settings".into(),
+        )
+        .unwrap();
+        let descriptor = admission.descriptor_path();
+        self.run(
+            recipe,
+            &[
+                "--output-format",
+                "json",
+                "--recovery-descriptor",
+                descriptor.to_str().unwrap(),
+            ],
+        )
+    }
+
+    fn tree(&self, id: &str) -> Value {
+        let path = format!("state/runs/{id}/recovery/tree.json");
+        serde_json::from_slice(&std::fs::read(self.root.join(path)).unwrap()).unwrap()
+    }
+
+    /// What the steps noted since the last call.
+    fn events(&self) -> Vec<String> {
+        let path = self.root.join("events");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(path);
+        text.lines().map(str::to_owned).collect()
+    }
+}
+
+#[test]
+fn a_return_runs_the_steps_between_again_in_order() {
+    let host = Host::new();
+    let run = host.json(
+        r#"
+name: loop
+steps:
+  - {id: first, command: 'echo "first {{recipe_pass}}" >> "$EVENTS"'}
+  - {id: second, command: 'echo "second {{recipe_pass}}" >> "$EVENTS"'}
+  - id: third
+    command: echo "third {{recipe_pass}}" >> "$EVENTS"
+    return_to: {step: first, when: recipe_pass < 3}
+  - {id: last, command: 'echo last >> "$EVENTS"'}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        [
+            "first 1", "second 1", "third 1", "first 2", "second 2", "third 2", "first 3",
+            "second 3", "third 3", "last"
+        ]
+    );
+    let pass = ["first completed", "second completed", "third completed"];
+    let mut expected = pass.repeat(3);
+    expected.push("last completed");
+    assert_eq!(run.steps(), expected);
+    assert_eq!(
+        run.returns(),
+        [json!(["third", "first", 2]), json!(["third", "first", 3])]
+    );
+    assert!(
+        run.stderr.contains("third → first (pass 3)"),
+        "{}",
+        run.stderr
+    );
+    assert_eq!(run.result()["context"]["recipe_pass"], 3);
+}
+
+#[test]
+fn a_recipe_step_returns_on_what_its_child_exported() {
+    let host = Host::new();
+    host.recipe(
+        "check",
+        r#"
+name: check
+steps:
+  - id: decide
+    command: if [ "{{work_done}}" = twice ]; then echo go; else echo again; fi
+    output: check_next
+"#,
+    );
+    let run = host.json(
+        r#"
+name: parent
+steps:
+  - id: prepare
+    command: echo "prepare after '{{check_next}}'" >> "$EVENTS"
+  - id: work
+    command: if [ "{{recipe_pass}}" = 2 ]; then echo twice; else echo once; fi
+    output: work_done
+  - id: check
+    type: recipe
+    recipe: check
+    return_to:
+      step: prepare
+      when: "check_next == 'again' and recipe_pass < 4"
+  - {id: on, command: 'echo "on {{check_next}}" >> "$EVENTS"'}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        ["prepare after ''", "prepare after 'again'", "on go"]
+    );
+    assert_eq!(run.returns(), [json!(["check", "prepare", 2])]);
+}
+
+#[test]
+fn a_step_skipped_in_a_later_pass_has_no_output_of_an_earlier_one() {
+    let host = Host::new();
+    host.recipe(
+        "child",
+        "name: child\nsteps:\n  - {id: c, command: echo exported, output: from_child}\n",
+    );
+    let run = host.json(
+        r#"
+name: outputs
+context: {kept_input: given}
+steps:
+  - {id: start, command: 'echo "start [{{once}}] [{{from_child}}] [{{reason}}] [{{kept_input}}]" >> "$EVENTS"'}
+  - {id: once, condition: recipe_pass == 1, command: echo value, output: once}
+  - {id: child, condition: recipe_pass == 1, recipe: child, output: child_result}
+  - id: back
+    command: echo because {{recipe_pass}}
+    output: reason
+    return_to: {step: start, when: recipe_pass < 2}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        ["start [] [] [] [given]", "start [] [] [because 1] [given]"]
+    );
+    let context = &run.result()["context"];
+    for name in ["once", "from_child", "child_result"] {
+        assert_eq!(context.get(name), Some(&Value::Null), "{name}: {context}");
+    }
+    assert_eq!(context["reason"], "because 2");
+    assert_eq!(context["kept_input"], "given");
+}
+
+#[test]
+fn a_kept_output_becomes_null_when_its_step_is_skipped_or_fails_later() {
+    for ending in ["condition: recipe_pass == 1", "continue_on_error: true"] {
+        let host = Host::new();
+        let run = host.json(&format!(
+            r#"
+name: kept
+steps:
+  - {{id: start, command: 'echo "start [{{{{reason}}}}]" >> "$EVENTS"'}}
+  - id: back
+    command: test "{{{{recipe_pass}}}}" = 1 && echo again
+    output: reason
+    {ending}
+    return_to: {{step: start, when: reason == 'again'}}
+  - {{id: end, command: 'echo "end [{{{{reason}}}}]" >> "$EVENTS"'}}
+"#
+        ));
+        assert_eq!(run.code, Some(0), "{ending}: {}", run.stderr);
+        assert_eq!(
+            host.events(),
+            ["start []", "start [again]", "end []"],
+            "{ending}"
+        );
+        assert_eq!(
+            run.result()["context"].get("reason"),
+            Some(&Value::Null),
+            "{ending}"
+        );
+    }
+}
+
+#[test]
+fn a_child_starts_a_later_pass_with_its_own_defaults() {
+    let host = Host::new();
+    host.recipe(
+        "child",
+        r#"
+name: child
+context: {mode: fast, given: own}
+steps:
+  - {id: c, command: 'echo "child {{mode}} {{given}} pass {{recipe_pass}}" >> "$EVENTS"'}
+  - {id: change, command: echo slow, output: mode}
+"#,
+    );
+    let run = host.json(
+        r#"
+name: parent
+steps:
+  - {id: child, recipe: child, context: {given: explicit}}
+  - {id: back, command: 'true', return_to: {step: child, when: recipe_pass < 2}}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        ["child fast explicit pass 1", "child fast explicit pass 2"]
+    );
+}
+
+#[test]
+fn the_runner_owns_the_name_of_the_pass_only_in_a_recipe_with_the_field() {
+    let host = Host::new();
+    host.recipe(
+        "child",
+        r#"
+name: child
+steps:
+  - {id: c, command: 'echo "child {{recipe_pass}}" >> "$EVENTS"'}
+  - {id: again, command: 'true', return_to: {step: c, when: recipe_pass < 3}}
+"#,
+    );
+    let steps = r#"
+  - {id: a, command: echo 7, output: recipe_pass}
+  - {id: b, command: 'echo "parent {{recipe_pass}}" >> "$EVENTS"'}
+  - {id: child, recipe: child}
+  - id: c
+    command: echo "parent {{recipe_pass}}" >> "$EVENTS"
+"#;
+    let run = host.json(&format!(
+        "name: owns\ncontext: {{recipe_pass: 9}}\nsteps:{steps}    return_to: {{step: c0, when: 'false'}}\n"
+    ).replace("steps:\n", "steps:\n  - {id: c0, command: 'true'}\n"));
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        ["parent 1", "child 1", "child 2", "child 3", "parent 1"]
+    );
+
+    let run = host.json(&format!(
+        "name: free\ncontext: {{recipe_pass: 9}}\nsteps:{steps}"
+    ));
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        ["parent 7", "child 1", "child 2", "child 3", "parent 7"]
+    );
+    assert_eq!(run.result()["context"]["recipe_pass"], 7);
+}
+
+#[test]
+fn a_loop_that_does_not_stop_ends_at_the_total_step_limit() {
+    let host = Host::new();
+    let run = host.json(
+        r#"
+name: endless
+recursion: {max_total_steps: 7}
+steps:
+  - {id: a, command: 'echo a >> "$EVENTS"'}
+  - {id: b, command: 'echo b >> "$EVENTS"', return_to: {step: a, when: 'true'}}
+"#,
+    );
+    assert_eq!(run.code, Some(1));
+    assert_eq!(host.events(), ["a", "b", "a", "b", "a", "b", "a"]);
+    let result = run.result();
+    let last = result["step_results"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["error"], "Total step limit (7) exceeded");
+}
+
+#[test]
+fn a_return_that_cannot_work_is_refused_when_the_recipe_loads() {
+    let group = "parallel_group: g, ";
+    for (target, on_a, on_b, reason) in [
+        ("c", "", "", "later"),
+        ("b", "", "", "itself"),
+        ("nowhere", "", "", "unknown"),
+        ("a", group, "", "parallel group"),
+        ("a", "", group, "parallel group"),
+    ] {
+        let host = Host::new();
+        let run = host.json(&format!(
+            r#"
+name: refused
+steps:
+  - {{id: a, {on_a}command: 'echo a >> "$EVENTS"'}}
+  - {{id: b, {on_b}command: 'true', return_to: {{step: {target}, when: 'true'}}}}
+  - {{id: c, command: 'true'}}
+"#
+        ));
+        assert_eq!(run.code, Some(2), "{target}: {}", run.stderr);
+        assert!(
+            run.stderr.contains("Step 'b'") && run.stderr.contains(reason),
+            "{target}: {}",
+            run.stderr
+        );
+        assert!(host.events().is_empty());
+    }
+    for value in [
+        "{step: a, when: 'true', max: 3}",
+        "{step: a, when: 'true', then: a}",
+        "{step: a}",
+        "{when: 'true'}",
+    ] {
+        let host = Host::new();
+        let run = host.json(&format!(
+            "name: refused\nsteps:\n  - {{id: a, command: 'true'}}\n  - {{id: b, command: 'true', return_to: {value}}}\n"
+        ));
+        assert_eq!(run.code, Some(2), "{value}: {}", run.stderr);
+    }
+}
+
+#[test]
+fn an_extending_recipe_returns_to_an_inherited_step() {
+    let host = Host::new();
+    host.recipe(
+        "base",
+        "name: base\nsteps:\n  - {id: a, command: 'echo a >> \"$EVENTS\"'}\n",
+    );
+    let extending = |target: &str| {
+        format!(
+            "name: child\nextends: base\nsteps:\n  - {{id: b, command: 'echo b >> \"$EVENTS\"', return_to: {{step: {target}, when: recipe_pass < 2}}}}\n"
+        )
+    };
+    let run = host.json(&extending("a"));
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(host.events(), ["a", "b", "a", "b"]);
+
+    // An unknown target is known only once the base is read. No step runs.
+    let run = host.json(&extending("nowhere"));
+    assert_eq!(run.code, Some(1));
+    assert!(host.events().is_empty());
+    let result = run.result();
+    assert_eq!(result["step_results"][0]["step_id"], "b");
+    assert!(
+        result["step_results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Step 'b'")
+    );
+}
+
+const HOOKS: &str = r#"
+hooks:
+  pre_step: echo pre >> "$EVENTS"
+  post_step: echo post >> "$EVENTS"
+  on_error: echo error >> "$EVENTS"
+"#;
+
+#[test]
+fn a_recipe_without_the_field_runs_its_steps_and_hooks_as_before() {
+    let host = Host::new();
+    let run = host.json(&format!(
+        r#"
+name: plain
+{HOOKS}
+steps:
+  - {{id: a, command: 'echo a >> "$EVENTS"; echo out', output: a}}
+  - {{id: skipped, condition: a == 'other', command: 'echo never >> "$EVENTS"'}}
+  - {{id: fails, command: 'echo fails >> "$EVENTS"; exit 1', continue_on_error: true}}
+  - {{id: p, parallel_group: g, command: 'echo p >> "$EVENTS"'}}
+  - {{id: z, command: 'echo z >> "$EVENTS"'}}
+"#
+    ));
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        [
+            "pre", "a", "post", "pre", "post", "pre", "fails", "error", "pre", "p", "post", "pre",
+            "z", "post"
+        ]
+    );
+    assert_eq!(run.result()["context"], json!({"a": "out"}));
+    assert!(run.returns().is_empty());
+}
+
+#[test]
+fn a_return_is_read_after_the_hooks_of_the_step() {
+    let host = Host::new();
+    let run = host.json(&format!(
+        r#"
+name: hooks
+{HOOKS}
+steps:
+  - {{id: a, command: 'echo a >> "$EVENTS"'}}
+  - id: b
+    command: echo b >> "$EVENTS"; exit 1
+    continue_on_error: true
+    return_to: {{step: a, when: recipe_pass < 2}}
+"#
+    ));
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let pass = ["pre", "a", "post", "pre", "b", "error"];
+    assert_eq!(host.events(), pass.repeat(2));
+}
+
+#[test]
+fn a_return_is_not_read_after_a_skipped_step_or_a_fatal_failure() {
+    for (step, code) in [
+        ("condition: 'false', command: 'true'", 0),
+        ("command: exit 1", 1),
+    ] {
+        let host = Host::new();
+        let run = host.json(&format!(
+            r#"
+name: unread
+steps:
+  - {{id: a, command: 'echo a >> "$EVENTS"'}}
+  - {{id: b, {step}, return_to: {{step: a, when: 'true'}}}}
+"#
+        ));
+        assert_eq!(run.code, Some(code), "{step}: {}", run.stderr);
+        assert_eq!(host.events(), ["a"], "{step}");
+    }
+}
+
+#[test]
+fn a_when_that_cannot_be_read_fails_the_step() {
+    for (more, code, last) in [
+        ("", 1, vec![]),
+        ("continue_on_error: true", 0, vec!["pre", "z", "post"]),
+    ] {
+        let host = Host::new();
+        let run = host.json(&format!(
+            r#"
+name: unreadable
+{HOOKS}
+steps:
+  - {{id: a, command: 'echo a >> "$EVENTS"'}}
+  - id: b
+    command: echo b >> "$EVENTS"
+    return_to: {{step: a, when: "recipe_pass <"}}
+    {more}
+  - {{id: z, command: 'echo z >> "$EVENTS"'}}
+"#
+        ));
+        assert_eq!(run.code, Some(code), "{}", run.stderr);
+        let mut expected = vec!["pre", "a", "post", "pre", "b", "post"];
+        expected.extend(last);
+        assert_eq!(host.events(), expected);
+        let failed = &run.result()["step_results"][1];
+        assert_eq!(failed["status"], "failed");
+        let error = failed["error"].as_str().unwrap();
+        assert!(
+            error.contains("'b'") && error.contains("return_to"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_dry_run_reports_the_field_and_returns_nowhere() {
+    let recipe = r#"
+name: dry
+steps:
+  - {id: a, command: 'echo a >> "$EVENTS"'}
+  - {id: b, command: 'true', return_to: {step: a, when: recipe_pass < 5}}
+"#;
+    let host = Host::new();
+    let run = host.run(recipe, &["--dry-run", "--output-format", "json"]);
+    assert_eq!(run.steps(), ["a skipped", "b skipped"]);
+    assert_eq!(
+        run.result()["step_results"][1]["return_to"],
+        json!({"step": "a", "when": "recipe_pass < 5"})
+    );
+    for args in ["--dry-run", "--explain"] {
+        let run = host.run(recipe, &[args]);
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        assert_eq!(
+            run.stdout
+                .matches("returns to 'a' if recipe_pass < 5")
+                .count(),
+            1,
+            "{args}: {}",
+            run.stdout
+        );
+    }
+    assert!(host.events().is_empty());
+}
+
+/// A recipe whose steps may all be reused. Pass 1 returns from `check` to
+/// `work`; `test` meets a usage limit while the flag `limit` is set.
+const RECOVERABLE: &str = r#"
+name: recoverable
+recovery:
+  version: 1
+  persist:
+    context: [plan, made, reason]
+    outputs: [plan, work, test, check, end]
+steps:
+  - id: plan
+    command: echo "plan {{recipe_pass}} [{{reason}}]" >> "$EVENTS"; echo planned
+    output: plan
+    recovery: {replay: reuse}
+  - id: work
+    command: echo "work {{recipe_pass}} [{{reason}}]" >> "$EVENTS"; echo made {{recipe_pass}}
+    output: made
+    recovery: {replay: reuse}
+  - id: test
+    command: echo "test {{recipe_pass}} [{{made}}]" >> "$EVENTS"; if [ {{recipe_pass}} = 2 ] && [ -f "$FLAGS/limit" ]; then echo "You've hit your session limit" >&2; exit 1; fi
+    recovery: {replay: reuse}
+  - id: check
+    command: echo "check {{recipe_pass}}" >> "$EVENTS"; echo reason {{recipe_pass}}
+    output: reason
+    recovery: {replay: reuse}
+    return_to: {step: work, when: recipe_pass < 2}
+  - id: end
+    command: echo "end {{recipe_pass}} [{{reason}}]" >> "$EVENTS"
+    recovery: {replay: reuse}
+"#;
+
+#[test]
+fn a_reusable_step_of_the_first_pass_runs_again_in_the_second() {
+    let host = Host::new();
+    let run = host.attempt("a", RECOVERABLE);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        [
+            "plan 1 []",
+            "work 1 []",
+            "test 1 [made 1]",
+            "check 1",
+            "work 2 [reason 1]",
+            "test 2 [made 2]",
+            "check 2",
+            "end 2 [reason 2]"
+        ]
+    );
+    // The store holds the latest pass alone.
+    let tree = host.tree("a");
+    let passes: Vec<_> = tree["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["result"]["step_id"].as_str().unwrap(),
+                r["probe"]["inputs"]["recipe_pass"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        passes,
+        [
+            ("plan", 1),
+            ("work", 2),
+            ("test", 2),
+            ("check", 2),
+            ("end", 2)
+        ]
+    );
+}
+
+#[test]
+fn a_resume_in_the_second_pass_keeps_what_that_pass_had_finished() {
+    let host = Host::new();
+    host.flag("limit", true);
+    let run = host.attempt("a", RECOVERABLE);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(host.events().last().unwrap(), "test 2 [made 2]");
+    host.flag("limit", false);
+
+    let run = host.attempt("b", RECOVERABLE);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        ["test 2 [made 2]", "check 2", "end 2 [reason 2]"]
+    );
+    let result = run.result();
+    assert_eq!(result["context"]["recipe_pass"], 2);
+    let restored: Vec<_> = result["recovery"]["restored_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["step_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(restored, ["plan", "work"]);
+}
+
+#[test]
+fn a_changed_recipe_starts_from_its_first_pass() {
+    let host = Host::new();
+    host.flag("limit", true);
+    host.attempt("a", RECOVERABLE);
+    host.events();
+    host.flag("limit", false);
+    let changed = RECOVERABLE.replace("recipe_pass < 2}", "recipe_pass < 1}");
+    let run = host.attempt("b", &changed);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        [
+            "work 1 []",
+            "test 1 [made 1]",
+            "check 1",
+            "end 1 [reason 1]"
+        ]
+    );
+    assert!(run.stderr.contains("recipe changed"), "{}", run.stderr);
+}
+
+#[test]
+fn an_output_that_may_not_be_saved_is_left_out_of_the_store_with_a_warning() {
+    let host = Host::new();
+    host.flag("limit", true);
+    let recipe = RECOVERABLE.replace("[plan, made, reason]", "[plan, made]");
+    let run = host.attempt("a", &recipe);
+    assert_eq!(run.code, Some(1));
+    assert!(
+        run.stderr
+            .lines()
+            .any(|l| l.contains("'check'") && l.contains("'reason'")),
+        "{}",
+        run.stderr
+    );
+    assert!(!host.tree("a")["returns"].to_string().contains("reason 1"));
+}
+
+#[test]
+fn a_resume_forgets_a_kept_output_when_its_step_is_skipped() {
+    let host = Host::new();
+    host.flag("limit", true);
+    let recipe = RECOVERABLE.replace(
+        "  - id: check\n",
+        "  - id: check\n    condition: recipe_pass == 1\n",
+    );
+    host.attempt("a", &recipe);
+    host.events();
+    host.flag("limit", false);
+    let run = host.attempt("b", &recipe);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(host.events(), ["test 2 [made 2]", "end 2 []"]);
+}
+
+#[test]
+fn a_child_without_the_field_reuses_its_steps_in_a_later_pass_of_its_parent() {
+    let host = Host::new();
+    host.recipe(
+        "child",
+        r#"
+name: child
+recovery: {version: 1, persist: {context: [one], outputs: [one, two]}}
+steps:
+  - id: one
+    command: echo "one {{recipe_pass}}" >> "$EVENTS"; echo x
+    output: one
+    recovery: {replay: reuse}
+  - id: two
+    command: echo "two {{recipe_pass}}" >> "$EVENTS"; if [ {{recipe_pass}} = 2 ] && [ -f "$FLAGS/limit" ]; then echo "You've hit your session limit" >&2; exit 1; fi
+    recovery: {replay: reuse}
+"#,
+    );
+    let parent = r#"
+name: parent
+recovery: {version: 1, persist: {context: [one], outputs: []}}
+steps:
+  - {id: child, recipe: child}
+  - {id: back, command: 'true', return_to: {step: child, when: recipe_pass < 2}}
+"#;
+    host.flag("limit", true);
+    let run = host.attempt("a", parent);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(host.events(), ["one 1", "two 1", "one 2", "two 2"]);
+    host.flag("limit", false);
+    let run = host.attempt("b", parent);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(host.events(), ["two 2"]);
+}
+
+#[test]
+fn a_return_in_the_parent_forgets_the_passes_of_its_child() {
+    let host = Host::new();
+    host.recipe(
+        "child",
+        r#"
+name: child
+recovery: {version: 1, persist: {context: [], outputs: []}}
+steps:
+  - {id: c, command: 'echo "child {{recipe_pass}}" >> "$EVENTS"'}
+  - {id: again, command: 'true', return_to: {step: c, when: recipe_pass < 2}}
+"#,
+    );
+    let run = host.attempt(
+        "a",
+        r#"
+name: parent
+recovery: {version: 1, persist: {context: [], outputs: []}}
+steps:
+  - {id: child, recipe: child}
+  - {id: back, command: 'true', return_to: {step: child, when: recipe_pass < 2}}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(host.events(), ["child 1", "child 2", "child 1", "child 2"]);
+}
+
+#[test]
+fn a_run_without_a_return_stores_what_it_stored_before() {
+    let host = Host::new();
+    let recipe = "name: plain\nrecovery: {version: 1, persist: {context: [], outputs: [a]}}\nsteps:\n  - {id: a, command: 'echo a >> \"$EVENTS\"', recovery: {replay: reuse}}\n  - {id: b, command: 'if [ -f \"$FLAGS/limit\" ]; then echo \"You''ve hit your session limit\" >&2; exit 1; fi'}\n";
+    host.flag("limit", true);
+    host.attempt("a", recipe);
+    // The shape that earlier builds wrote, which this build reads.
+    let tree = host.tree("a");
+    let mut keys: Vec<_> = tree.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "blockages",
+            "generation",
+            "identity",
+            "outcome",
+            "records",
+            "report",
+            "repositories",
+            "revision",
+            "run_id",
+            "schema_version",
+            "sequence"
+        ]
+    );
+    assert_eq!(tree["records"][0]["probe"]["inputs"], json!({}));
+    host.flag("limit", false);
+    let run = host.attempt("b", recipe);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(host.events(), ["a"]);
+}
+
+/// Checkpoints have no option on the command line, so this uses the library.
+#[test]
+fn a_checkpoint_after_a_return_leaves_out_the_steps_that_run_again() {
+    let host = Host::new();
+    let name = format!("return-{}", uuid::Uuid::new_v4());
+    let events = host.root.join("events");
+    let recipe = RecipeParser::new()
+        .parse(&format!(
+            r#"
+name: {name}
+steps:
+  - {{id: a, command: 'echo "a {{{{recipe_pass}}}}" >> {events}'}}
+  - {{id: b, command: 'echo "b {{{{recipe_pass}}}}" >> {events}; test "{{{{recipe_pass}}}}" = 1 -o -f {flag}'}}
+  - {{id: c, command: 'echo "c {{{{recipe_pass}}}}" >> {events}', return_to: {{step: b, when: recipe_pass < 2}}}}
+"#,
+            events = events.display(),
+            flag = host.root.join("go").display(),
+        ))
+        .unwrap();
+    let runner = || {
+        RecipeRunner::new(CLISubprocessAdapter::new())
+            .with_working_dir(host.root.to_str().unwrap())
+            .with_checkpoints(true)
+    };
+    let path = std::env::temp_dir().join(format!(
+        "amplihack-checkpoint-{name}-{}.json",
+        std::process::id()
+    ));
+    let first = runner().execute(&recipe, None);
+    let checkpoint = RecipeCheckpoint::load(&path);
+    let _ = std::fs::remove_file(&path);
+    let checkpoint = checkpoint.unwrap();
+    assert!(!first.success);
+    assert_eq!(host.events(), ["a 1", "b 1", "c 1", "b 2"]);
+    assert_eq!(checkpoint.completed_steps, ["a"]);
+    assert_eq!(checkpoint.context["recipe_pass"], 2);
+
+    host.flag("go", true);
+    let second = runner()
+        .with_resume_from(&checkpoint)
+        .execute(&recipe, Some(checkpoint.context.clone()));
+    let _ = std::fs::remove_file(&path);
+    assert!(second.success);
+    assert_eq!(host.events(), ["b 2", "c 2"]);
+}
