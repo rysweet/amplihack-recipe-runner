@@ -624,6 +624,9 @@ These reports count as a usage limit, in any letter case:
 - of Claude Code, `You've hit your` followed by `limit`, `session limit`,
   `5-hour limit`, `weekly limit`, `usage limit`, `Opus limit`, `Sonnet limit` or
   `Fable limit`, or by a text with `spend limit` on the same line;
+- of Claude Code, a line that begins with `You've hit your` and holds `limit` and
+  a middle dot (`·`), whatever limit it names, and a line that begins with
+  `Claude AI usage limit reached|` and a number;
 - `You've reached your usage limit`;
 - of Codex, a closing error that opens with `You've hit your usage limit` or
   `Usage limit reached. You've reached your usage limit`.

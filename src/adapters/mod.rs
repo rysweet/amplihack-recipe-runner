@@ -34,7 +34,9 @@ pub(crate) struct PersistentRateLimit(pub String);
 /// Whether a failure text holds a client's report of a spent allowance.
 ///
 /// Only the sentence of a stop counts. A client also names a limit in a notice
-/// after which it goes on, such as "Opus limit reached".
+/// after which it goes on, such as "Opus limit reached". A line in one of the
+/// two forms at which the launcher waits for Claude Code counts whatever limit
+/// it names: without stand-ins, the same step would wait there.
 pub(crate) fn mentions_usage_limit(text: &str) -> bool {
     const STOPPED: &str = "you've hit your ";
     let text = text.to_lowercase().replace('\u{2019}', "'");
@@ -58,6 +60,13 @@ pub(crate) fn mentions_usage_limit(text: &str) -> bool {
                     .lines()
                     .next()
                     .is_some_and(|line| line.contains("spend limit"))
+        })
+        || text.lines().map(str::trim).any(|line| {
+            line.strip_prefix(STOPPED)
+                .is_some_and(|rest| rest.contains("limit") && rest.contains('\u{b7}'))
+                || line
+                    .strip_prefix("claude ai usage limit reached|")
+                    .is_some_and(|reset| reset.starts_with(|c: char| c.is_ascii_digit()))
         })
 }
 

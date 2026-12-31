@@ -161,7 +161,10 @@ impl<A: Adapter> RecipeRunner<A> {
                 return Err(error);
             }
             #[cfg(unix)]
-            self.clear_reported_limit(&launch.step_id)?;
+            if let Err(fault) = self.clear_reported_limit(&launch.step_id) {
+                // The limit ended the entry: keep its text and log location.
+                return Err(error.context(fault.to_string()));
+            }
             entry += 1;
         }
     }
