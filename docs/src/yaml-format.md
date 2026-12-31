@@ -614,8 +614,9 @@ the turn before it **failed** and the runner reads that failure as one of these:
 - a rate limit that is still there after the
   [short retries](rate-limit-handling.md), which come first and are unchanged.
 
-A Codex turn whose allowance is spent is reported as a general failure, so it
-does not give the step to a stand-in. A Codex rate limit does.
+Not every client's spent allowance is read as a usage limit. A Codex or Copilot
+turn whose allowance is spent is reported as a general failure, so it does not
+give the step to a stand-in. A rate limit of either client does.
 
 Any other failure ends the step. A successful answer that mentions a limit is an
 answer. Each entry is tried once, as a fresh session with the same prompt. When
