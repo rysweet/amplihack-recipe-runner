@@ -178,7 +178,9 @@ impl ResolvedLaunch {
 }
 
 /// Store a step's output under its `output` name. When the step has stand-ins,
-/// `<output>_answered_by` tells later steps which entry gave the answer.
+/// `<output>_answered_by` tells later steps which entry gave the answer. Another
+/// step that takes the same `output` name sets an earlier entry to null: null,
+/// unlike a removed key, also reaches the parent of a child recipe.
 fn store_output(ctx: &mut RecipeContext, step: &Step, result: &StepResult) {
     let Some(key) = &step.output else {
         return;
@@ -186,6 +188,7 @@ fn store_output(ctx: &mut RecipeContext, step: &Step, result: &StepResult) {
     let value = serde_json::from_str(&result.output)
         .unwrap_or_else(|_| Value::String(result.output.clone()));
     ctx.set(key, value);
+    let answered_by_key = format!("{key}_answered_by");
     if let Some(entry) = result.answered_by {
         let answered_by = serde_json::json!({
             "entry": entry,
@@ -193,8 +196,25 @@ fn store_output(ctx: &mut RecipeContext, step: &Step, result: &StepResult) {
             "model": result.model,
             "effort": result.effort,
         });
-        ctx.set(&format!("{key}_answered_by"), answered_by);
+        ctx.set(&answered_by_key, answered_by);
+    } else if ctx
+        .data()
+        .get(&answered_by_key)
+        .is_some_and(is_answering_entry)
+    {
+        ctx.set(&answered_by_key, Value::Null);
     }
+}
+
+/// Whether `value` is an entry that [`store_output`] wrote, and not a variable
+/// of the recipe that has the same name.
+fn is_answering_entry(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| {
+        map.len() == 4
+            && ["entry", "agent_binary", "model", "effort"]
+                .iter()
+                .all(|key| map.contains_key(*key))
+    })
 }
 
 /// The variables of a bash step or hook. `program` is the one that a parent

@@ -548,6 +548,46 @@ steps:
 }
 
 #[test]
+fn a_new_answer_without_stand_ins_clears_who_gave_the_earlier_one() {
+    let host = Host::new().fails("claude-limited", USAGE_LIMIT).child(
+        "child",
+        "name: child\nsteps:\n  - {id: again, type: agent, prompt: hi, output: verdict}\n",
+    );
+    let review = "{id: review, type: agent, prompt: hi, model: limited, output: verdict, stand_ins: [{agent_binary: codex}]}";
+    for later in [
+        "{id: again, type: agent, prompt: hi, output: verdict}",
+        "{id: again, command: echo hi, output: verdict}",
+        "{id: again, command: echo hi, output: verdict, parallel_group: g}",
+        "{id: nested, type: recipe, recipe: child}",
+    ] {
+        let run = host.run(
+            &format!("name: r\nsteps:\n  - {review}\n  - {later}\n"),
+            &["-R", "."],
+            &[],
+        );
+        assert!(run.succeeded(), "{}", run.result);
+        let context = &run.result["context"];
+        assert_ne!(context["verdict"], "from codex", "{later}");
+        assert!(context["verdict_answered_by"].is_null(), "{later}");
+    }
+}
+
+#[test]
+fn a_variable_of_the_recipe_that_ends_in_answered_by_is_kept() {
+    let host = Host::new();
+    let run = host.run(
+        "name: r\ncontext: {verdict_answered_by: {agent_binary: mine}}\nsteps:\n  - {id: review, type: agent, prompt: hi, output: verdict}\n",
+        &[],
+        &[],
+    );
+    assert!(run.succeeded(), "{}", run.result);
+    assert_eq!(
+        run.result["context"]["verdict_answered_by"],
+        json!({"agent_binary": "mine"})
+    );
+}
+
+#[test]
 fn a_repair_starts_with_the_entry_that_answered() {
     let recipe = r#"
 name: r

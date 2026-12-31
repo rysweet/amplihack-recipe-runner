@@ -673,8 +673,11 @@ value that was not set is `null`:
 ```
 
 The variable is set only when the step has at least one stand-in, whether or not
-one was needed. A recipe that uses `recovery` lists the variable under
-`persist.context` beside the output, or the step is not reused.
+one was needed. When a later step without stand-ins stores its answer under the
+same `output` name, the variable becomes `null`.
+
+A recipe that uses `recovery` lists the variable under `persist.context` beside
+the output, or the step is not reused.
 
 The [record of the step](step-context-contract.md#step-records) lists every turn
 and the reason for each stand-in. The log that `--progress` writes has one
