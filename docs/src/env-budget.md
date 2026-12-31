@@ -180,8 +180,8 @@ steps:
 > trailing newlines.
 
 The preamble applies to every path that goes through `execute_bash_step`:
-sequential bash steps, `parallel_group` bash steps, and `pre_step`/`post_step`
-hooks.
+sequential bash steps, `parallel_group` bash steps, `pre_step`/`post_step`
+hooks and a step's `after`.
 
 ### Spilled variables are shell-local, not exported
 

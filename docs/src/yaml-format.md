@@ -68,6 +68,7 @@ step.
 | `agent_binary`      | string          | no       | —       | Program that runs an agent step, or the child run of a recipe step; rendered as a template (see below) |
 | `stand_ins`         | list of maps, or text | no | —       | Agent steps only; who takes the step next after a usage or rate limit (see below) |
 | `return_to`         | map             | no       | —       | Goes on from an earlier step when a condition holds (see below) |
+| `after`             | string          | no       | —       | Shell command that runs after this step and is told how it ended (see below) |
 | `recipe`            | string          | no       | —       | Sub-recipe name (recipe steps)                           |
 | `recovery_on_failure` | bool            | no       | `false` | Attempt agentic recovery if sub-recipe fails (see below) |
 | `context`           | map             | no       | —       | Context overrides passed to sub-recipe                   |
@@ -728,6 +729,90 @@ and the reason for each stand-in. The log that `--progress` writes has one
 
 With `parse_json`, the repair of an answer goes to the entry that gave it. If that
 entry then meets a limit, the entries after it can take the repair.
+
+## A Command After a Step (`after`)
+
+`after` is a shell command that runs once its step has ended, whether the step
+succeeded, failed or timed out. Use it to release what the step held, or to
+report the end of the step:
+
+```yaml
+steps:
+  - id: review
+    prompt: Review the change.
+    output: review
+    timeout: 1800
+    after: ./release-place.sh
+```
+
+It is allowed on agent, bash and recipe steps. The command is rendered as a
+bash step's `command` is, and the same interpreter runs it with the same
+environment. It runs in the working directory of the run, as a hook does, and
+not in the step's `working_dir`.
+
+It runs inside the step: after the output is stored in the context, and before
+the recipe's `post_step` or `on_error`. A step with stand-ins, retries or a
+repair of its JSON runs it once, after the last of them. With `return_to` it runs
+once in each pass, before the return.
+
+### What the command is told
+
+| Variable | Value | Not set when |
+|----------|-------|--------------|
+| `AMPLIHACK_STEP_ID` | The step's `id` | The id [cannot be placed in an environment](step-context-contract.md#amplihack_step_id) |
+| `AMPLIHACK_STEP_OUTCOME` | `succeeded`, `failed` or `timed_out` | Always set |
+| `AMPLIHACK_STEP_EXIT_STATUS` | The exit status of the step's process | The step timed out, a signal ended it, no process was started, or the step is a recipe step |
+| `AMPLIHACK_STEP_AGENT_BINARY` | The program that answered an agent step | No agent was launched, or the step is not an agent step |
+| `AMPLIHACK_STEP_MODEL` | The model that answered an agent step | As above, or no model was chosen |
+| `AMPLIHACK_STEP_OUTPUT_FILE` | The path of a file with the step's output | Always set |
+
+A name that is not set has no value from outside the run or from a context
+variable either.
+
+For a step with stand-ins, the program and the model are those of the entry that
+answered. For a failed agent step, the outcome, the status, the program and the
+model are those of its last launch. A process can end with status `0` and the step
+still fail, for example when `parse_json_required` refuses its answer: the outcome
+is then `failed` and the status `0`. A degraded step has `succeeded`.
+
+The step id is text from the recipe. Quote it in a command, and do not use it as a
+path without a check.
+
+The output file holds the output that the step's record holds. It is empty for a
+failed step. Only the user of the run can read it (mode 0600), it lies in the
+temporary folder of the run, and it is removed after the command, also when the
+command fails. A runner that is killed while the command runs leaves the file.
+
+### Time limit
+
+The command runs under the step's `timeout`, counted anew. Without `timeout`, or
+with `timeout: 0`, it has no limit.
+[`--timeout-action report`](cli-reference.md#--timeout-action-killreport) applies to
+it as to a bash step.
+
+On a bash step with a limit, a command that itself exits with status 124 cannot be
+told from one that the limit ended. The outcome is then `timed_out`.
+
+### When the command fails
+
+A failing `after` does not change the result of the step: its status, output, error
+and duration stay, and the run goes on. The log has a warning that names the step
+and gives the exit status or the limit. It holds nothing that the command printed.
+Like a hook that fails, a command that fails after it wrote to standard output
+leaves that text in a private file, in the folder of `--log-dir` or in the temporary
+folder.
+
+In a run with recovery, a step whose `after` failed is not kept for reuse. A resumed
+run runs the step and its `after` again.
+
+### When it does not run
+
+- The step was skipped, by its `condition` or by tags.
+- The step was restored by recovery, or skipped by a resume from a checkpoint.
+- The step was not started: its `condition` could not be read, a value such as
+  `agent_binary` or `model` was refused, or the total step limit was reached.
+- The run is a dry run. The log says that the command would run.
+- The run was told to stop, or was killed.
 
 ## Going Back to an Earlier Step (`return_to`)
 

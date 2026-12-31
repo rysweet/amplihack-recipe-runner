@@ -114,9 +114,10 @@ impl Host {
         }
     }
 
-    /// One attempt of a run with durable recovery.
-    fn attempt(&self, recipe: &str) -> Run {
-        let dir = self.root.join("state/runs/a");
+    /// One attempt of a run with durable recovery. A later attempt has another
+    /// id and takes over what the earlier one stored.
+    fn attempt(&self, id: &str, recipe: &str) -> Run {
+        let dir = self.root.join("state/runs").join(id);
         Directory::open(&dir, true).unwrap();
         let admission = Admission::begin(
             &self.root.join("state"),
@@ -220,6 +221,12 @@ steps:
     prompt: hi
     model: m
     timeout: 1
+    continue_on_error: true
+    after: sh "$TOLD"
+  - id: codex
+    prompt: hi
+    agent_binary: codex
+    timeout: 1
     after: sh "$TOLD"
 "#,
     );
@@ -228,7 +235,8 @@ steps:
         host.events(),
         [
             "after shell timed_out - - - -rw------- []",
-            "after agent timed_out - claude m -rw------- []"
+            "after agent timed_out - claude m -rw------- []",
+            "after codex timed_out - codex - -rw------- []"
         ]
     );
 }
@@ -289,18 +297,70 @@ steps:
 #[test]
 fn a_failed_agent_step_tells_its_exit_status_and_program() {
     let host = Host::new();
-    host.agent("cat > /dev/null\nexit 9");
+    host.agent(
+        "cat > /dev/null\n[ \"$1\" = copilot ] && { echo 'rate limit exceeded' >&2; exit 8; }\nexit 9",
+    );
     let run = host.run(
         r#"
 name: r
 steps:
-  - {id: review, prompt: hi, after: sh "$TOLD"}
+  - {id: review, prompt: hi, continue_on_error: true, after: sh "$TOLD"}
+  - {id: codex, prompt: hi, agent_binary: codex, continue_on_error: true, after: sh "$TOLD"}
+  - {id: limited, prompt: hi, agent_binary: copilot, after: sh "$TOLD"}
 "#,
     );
     assert_eq!(run.code, Some(1), "{}", run.stderr);
     assert_eq!(
         host.events(),
-        ["after review failed 9 claude - -rw------- []"]
+        [
+            "after review failed 9 claude - -rw------- []",
+            "after codex failed 9 codex - -rw------- []",
+            "after limited failed 8 copilot - -rw------- []"
+        ]
+    );
+}
+
+#[test]
+fn only_a_limit_that_ended_the_step_is_a_timeout() {
+    let host = Host::new();
+    let run = host.run(
+        r#"
+name: r
+steps:
+  - {id: none, command: exit 124, continue_on_error: true, after: sh "$TOLD"}
+  - {id: zero, command: exit 124, timeout: 0, continue_on_error: true, after: sh "$TOLD"}
+  - {id: signal, command: kill -9 $$, after: sh "$TOLD"}
+"#,
+    );
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        [
+            "after none failed 124 - - -rw------- []",
+            "after zero failed 124 - - -rw------- []",
+            "after signal failed - - - -rw------- []"
+        ]
+    );
+}
+
+#[test]
+fn a_repair_that_fails_does_not_change_whose_answer_was_kept() {
+    let host = Host::new();
+    host.agent(&format!(
+        "[ -f \"$FLAGS/asked\" ] && exit 9\n: > \"$FLAGS/asked\"\n{ANSWERS}"
+    ));
+    let run = host.run(
+        r#"
+name: r
+steps:
+  - {id: review, prompt: hi, parse_json: true, after: sh "$TOLD"}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(run.step("review")["status"], "degraded");
+    assert_eq!(
+        host.events(),
+        ["after review succeeded 0 claude - -rw------- [from claude]"]
     );
 }
 
@@ -432,13 +492,13 @@ fn a_restored_step_runs_no_command() {
     let host = Host::new();
     let recipe = recoverable("sh \"$TOLD\"");
     std::fs::write(host.root.join("limit"), "").unwrap();
-    assert_ne!(host.attempt(&recipe).code, Some(0));
+    assert_ne!(host.attempt("a", &recipe).code, Some(0));
     assert_eq!(
         host.events(),
         ["work", "after work succeeded 0 - - -rw------- [made]"]
     );
     std::fs::remove_file(host.root.join("limit")).unwrap();
-    let run = host.attempt(&recipe);
+    let run = host.attempt("b", &recipe);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert!(host.events().is_empty());
 }
@@ -448,10 +508,10 @@ fn a_step_whose_command_failed_is_not_restored() {
     let host = Host::new();
     let recipe = recoverable("echo after >> \"$EVENTS\"; exit 1");
     std::fs::write(host.root.join("limit"), "").unwrap();
-    assert_ne!(host.attempt(&recipe).code, Some(0));
+    assert_ne!(host.attempt("a", &recipe).code, Some(0));
     assert_eq!(host.events(), ["work", "after"]);
     std::fs::remove_file(host.root.join("limit")).unwrap();
-    let run = host.attempt(&recipe);
+    let run = host.attempt("b", &recipe);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert_eq!(host.events(), ["work", "after"]);
 }
@@ -570,7 +630,7 @@ steps:
     host.agent(ANSWERS);
     for recovery in [false, true] {
         let run = if recovery {
-            host.attempt(recipe)
+            host.attempt("a", recipe)
         } else {
             host.run(recipe)
         };

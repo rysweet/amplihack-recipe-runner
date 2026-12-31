@@ -396,6 +396,7 @@ impl BashStdoutDiagnostic {
 /// Display, Debug and the error chain contain only the upstream command error.
 pub(crate) struct BashFailure {
     message: String,
+    pub(crate) ending: super::Ending,
     pub(crate) diagnostic: Option<BashStdoutDiagnostic>,
 }
 
@@ -1847,11 +1848,11 @@ impl CLISubprocessAdapter {
                             }
                             stop.store(true, Ordering::SeqCst);
                             let _ = heartbeat.join();
-                            anyhow::bail!(
-                                "Agent step timed out after {}s (killed pid {})",
-                                secs,
-                                pid
-                            );
+                            return Err(super::AgentFailure(
+                                format!("Agent step timed out after {secs}s (killed pid {pid})"),
+                                super::Ending::TimedOut,
+                            )
+                            .into());
                         }
                         // #205: a SIGINT/SIGTERM delivered to the runner stops
                         // this attempt; returning drops the private prompt file.
@@ -1980,7 +1981,7 @@ impl CLISubprocessAdapter {
 
                 // Retries exhausted on a persistent rate limit: fail explicitly
                 // with a clear message — never loop forever.
-                return Err(super::PersistentRateLimit(format!(
+                let message = format!(
                     "amplihack {} failed: rate limit persisted after {} retries \
                      ({} total attempts, last exit {})\n--- stdout (tail) ---\n{}\n\
                      --- stderr (tail) ---\n{}\n--- stderr-log: {}",
@@ -1991,12 +1992,12 @@ impl CLISubprocessAdapter {
                     crate::safe_tail(&stdout, 2000),
                     stderr_tail,
                     stderr_file.display()
-                ))
-                .into());
+                );
+                return Err(super::PersistentRateLimit(message, super::Ending::of(&status)).into());
             }
 
             // Non-rate-limit failure: preserve the existing fail-fast message.
-            anyhow::bail!(
+            let message = format!(
                 "amplihack {} failed (exit {})\n--- stdout (tail) ---\n{}\n--- stderr (tail) ---\n{}\n--- stderr-log: {}",
                 self.cli,
                 status.code().unwrap_or(-1),
@@ -2004,6 +2005,7 @@ impl CLISubprocessAdapter {
                 stderr_tail,
                 stderr_file.display()
             );
+            return Err(super::AgentFailure(message, super::Ending::of(&status)).into());
         }
     }
 }
@@ -2201,7 +2203,16 @@ impl Adapter for CLISubprocessAdapter {
                 )
             };
             let stderr = String::from_utf8_lossy(&output.stderr);
+            // 124 is what `timeout` exits with when it ended the command. A
+            // limit of 0 sets none.
+            let ended_by_limit =
+                kill_timeout.is_some_and(|secs| secs > 0) && output.status.code() == Some(124);
             return Err(BashFailure {
+                ending: if ended_by_limit {
+                    super::Ending::TimedOut
+                } else {
+                    super::Ending::of(&output.status)
+                },
                 message: format!(
                     "Command failed (exit {}): {}",
                     output.status.code().unwrap_or(-1),

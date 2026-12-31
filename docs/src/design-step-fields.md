@@ -15,7 +15,7 @@ Every field is optional. A recipe that uses none loads and runs as before, with 
 | `agent_binary` | The program that runs an agent step. Absent or empty: the program of the run. On a `type: recipe` step: the program of the child run. | released |
 | `stand_ins` | Ordered list of maps with optional `agent_binary`, `model`, `effort`. An entry takes the step only after a turn that a usage or rate limit turned away. | released, corrections below |
 | `return_to` | `{step, when}`: after this step, if `when` holds, the run goes on from the named earlier step of the same recipe. | built |
-| `after` | A shell command that runs after the step, and is told how it ended. | to build |
+| `after` | A shell command that runs after the step, and is told how it ended. | built |
 | `env`, rendered | The values of `env` are rendered against the context. Names keep the `AMPLIHACK_` prefix. | only on a named need |
 
 Not built, and why:

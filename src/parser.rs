@@ -59,6 +59,7 @@ const KNOWN_STEP_FIELDS: &[&str] = &[
     "agent_binary",
     "stand_ins",
     "return_to",
+    "after",
 ];
 
 /// Step fields that were honoured by earlier executors and are now ignored,
@@ -1398,6 +1399,7 @@ steps:
                 step: "w".into(),
                 when: "true".into(),
             }),
+            after: Some("c".into()),
             recovery: None,
             id: "x".into(),
             step_type: Some(StepType::Bash),

@@ -26,10 +26,48 @@ pub const OVERFLOW_ENV: &str = "AMPLIHACK_OVERFLOW_HARNESSES";
 /// The value of [`OVERFLOW_ENV`] that keeps a step on its program.
 pub const OVERFLOW_OFF: &str = "off";
 
-/// A rate limit that outlasted the short retries.
+/// A rate limit that outlasted the short retries, and how the last try ended.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub(crate) struct PersistentRateLimit(pub String);
+pub(crate) struct PersistentRateLimit(pub String, pub Ending);
+
+/// How the process of a step ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Ending {
+    Exited(i32),
+    Signalled,
+    /// The runner's limit ended it.
+    TimedOut,
+    /// No process was started, or the adapter does not say.
+    #[default]
+    Unknown,
+}
+
+impl Ending {
+    pub(crate) fn of(status: &std::process::ExitStatus) -> Self {
+        status.code().map_or(Self::Signalled, Self::Exited)
+    }
+}
+
+/// A failed agent process. Its text is the whole message, as for an untyped
+/// error; the ending is for the runner alone.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct AgentFailure(pub String, pub Ending);
+
+/// How the process behind a failed step ended, from the type of the error and
+/// never from its text.
+pub(crate) fn ending(error: &anyhow::Error) -> Ending {
+    if let Some(failure) = error.downcast_ref::<cli_subprocess::BashFailure>() {
+        failure.ending
+    } else if let Some(AgentFailure(_, ending)) = error.downcast_ref() {
+        *ending
+    } else if let Some(PersistentRateLimit(_, ending)) = error.downcast_ref() {
+        *ending
+    } else {
+        codex_exec::exit_ending(error).unwrap_or_default()
+    }
+}
 
 /// Whether a failure text holds a client's report of a spent allowance.
 ///
@@ -137,6 +175,19 @@ pub const STEP_EFFORT_ENV: &str = "AMPLIHACK_STEP_EFFORT";
 /// consumer's type.
 pub const CONTRACT_ENV_NAMES: &[&str] = &[STEP_ID_ENV, STEP_CONTEXT_ENV, STEP_EFFORT_ENV];
 
+/// Whether a step id can be placed in an environment as [`STEP_ID_ENV`].
+///
+/// Two ways it cannot: a control character, which cannot be carried safely,
+/// and a `KEY=value\0` string over the kernel's per-string limit, which would
+/// fail the whole `execve` with an opaque `E2BIG`. The length predicate is the
+/// crate's existing one (`inherited_env_entry_too_large` applies it to
+/// inherited variables at the same threshold), so there is one rule here, not
+/// two. The parser caps no step id, deliberately; this is where an id too long
+/// to travel costs one variable, not the run.
+pub(crate) fn step_id_fits_env(id: &str) -> bool {
+    !id.chars().any(char::is_control) && env_pair_bytes(STEP_ID_ENV, id) <= MAX_ARG_STRLEN
+}
+
 /// Everything an adapter needs in order to launch one agent step.
 ///
 /// Values are resolved: `model` and `effort` have been rendered against the
@@ -193,17 +244,7 @@ impl AgentLaunch {
     /// argument and a second route would be a second thing to keep in step.
     pub fn contract_env(&self) -> Vec<(&'static str, &str)> {
         let mut pairs = Vec::with_capacity(CONTRACT_ENV_NAMES.len());
-        // Two ways an id cannot be placed in the environment: a control
-        // character, which cannot be carried safely, and a `KEY=value\0`
-        // string over the kernel's per-string limit, which would fail the
-        // whole `execve` with an opaque `E2BIG`. The length predicate is the
-        // crate's existing one (`inherited_env_entry_too_large` applies it to
-        // inherited variables at the same threshold), so there is one rule
-        // here, not two. The parser caps no step id, deliberately; this is
-        // where an id too long to travel costs one variable, not the run.
-        let id_is_unusable = self.step_id.chars().any(char::is_control)
-            || env_pair_bytes(STEP_ID_ENV, &self.step_id) > MAX_ARG_STRLEN;
-        if id_is_unusable {
+        if !step_id_fits_env(&self.step_id) {
             // Omitting one variable is better than failing a valid step. The
             // log names the step and reports its length. The name is escaped,
             // because an id can carry a terminal escape sequence, and bounded,

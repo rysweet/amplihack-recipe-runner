@@ -287,6 +287,13 @@ pub struct Step {
     /// Go on from an earlier step of the same recipe when a condition holds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_to: Option<ReturnTo>,
+    /// A shell command that runs after this step has succeeded, failed or timed
+    /// out, and is told which.
+    ///
+    /// Rendered and run as the command of a bash step is, under the step's
+    /// `timeout`. It never changes the result of the step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 /// Where a step sends the run back to, and when.
@@ -625,6 +632,10 @@ pub struct StepResult {
     /// The step's `return_to`, in a dry run only: a dry run returns nowhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_to: Option<ReturnTo>,
+    /// Whether the step's `after` failed. The result stands, but recovery does
+    /// not store the step for reuse.
+    #[serde(skip)]
+    pub after_failed: bool,
 }
 
 impl Default for StepResult {
@@ -646,6 +657,7 @@ impl Default for StepResult {
             turns: Vec::new(),
             answered_by: None,
             return_to: None,
+            after_failed: false,
         }
     }
 }
@@ -854,6 +866,7 @@ mod tests {
             agent_binary: None,
             stand_ins: None,
             return_to: None,
+            after: None,
         };
         // Explicit type overrides all field-based inference
         assert_eq!(step.effective_type(), StepType::Bash);
@@ -890,6 +903,7 @@ mod tests {
             agent_binary: None,
             stand_ins: None,
             return_to: None,
+            after: None,
         };
         assert_eq!(step.effective_type(), StepType::Recipe);
     }
@@ -925,6 +939,7 @@ mod tests {
             agent_binary: None,
             stand_ins: None,
             return_to: None,
+            after: None,
         };
         assert_eq!(step.effective_type(), StepType::Agent);
     }
@@ -960,6 +975,7 @@ mod tests {
             agent_binary: None,
             stand_ins: None,
             return_to: None,
+            after: None,
         };
         assert_eq!(step.effective_type(), StepType::Agent);
     }
@@ -995,6 +1011,7 @@ mod tests {
             agent_binary: None,
             stand_ins: None,
             return_to: None,
+            after: None,
         };
         // command + prompt → Bash (prompt alone would be Agent, but command presence wins)
         assert_eq!(step.effective_type(), StepType::Bash);
@@ -1031,6 +1048,7 @@ mod tests {
             agent_binary: None,
             stand_ins: None,
             return_to: None,
+            after: None,
         };
         assert_eq!(step.effective_type(), StepType::Bash);
     }

@@ -87,7 +87,8 @@ files fail instead of being truncated.
 ### `--timeout-action <kill|report>`
 
 Choose what happens when an agent step's `timeout`, a shell step's `timeout` or the 30 second deadline of a
-`pre_step`, `post_step` or `on_error` hook is reached.
+`pre_step`, `post_step` or `on_error` hook is reached. A step's `after` runs under the step's `timeout` and counts
+as a shell step here.
 
 - `kill` (default): the child is killed and the step fails, as before.
 - `report`: the overrun is reported once on stderr, naming the kind of step, the limit and the process id, and the
@@ -222,6 +223,7 @@ These are still present, because the runner or the recipe sets them rather than 
   after this filter runs, so the option is not exhaustive over an agent child's environment. The same three names
   are removed from the inherited environment on every child, agent and bash alike and whatever the option says,
   so a value from an outer run never reaches an inner one;
+- on the command of a step's `after`, the [variables that tell it how the step ended](yaml-format.md#what-the-command-is-told);
 - a step's own `env:` block and the `RECIPE_VAR_*` variables for shell steps.
 
 `CLAUDECODE` is never passed, even if it is named. The runner's own settings read from its environment, such as
@@ -353,7 +355,7 @@ recipe-runner-rs deploy.yaml \
 
 ### `--dry-run`
 
-Parse and validate the recipe without executing any steps or `pre_step`, `post_step` and `on_error` hooks. Useful for checking recipe correctness before committing to a run.
+Parse and validate the recipe without executing any steps, `after` commands or `pre_step`, `post_step` and `on_error` hooks. Useful for checking recipe correctness before committing to a run.
 
 ```bash
 recipe-runner-rs deploy.yaml --dry-run
@@ -1062,7 +1064,7 @@ file (`<bash> <script-file>`); no step passes its source with `-c`.
 | Runs under the resolved interpreter | Does not |
 |---|---|
 | Every step with a `command:` field (`type: bash`) | Agent steps — they spawn the agent binary directly (`AMPLIHACK_AGENT_BINARY` selects that one) |
-| Every [lifecycle hook](yaml-format.md#recipehooks) — `hooks.pre_step`, `hooks.post_step`, `hooks.on_error` — which the runner executes as bash steps with a fixed 30-second timeout | Sub-recipe (`type: recipe`) steps, which run in-process |
+| Every [lifecycle hook](yaml-format.md#recipehooks) — `hooks.pre_step`, `hooks.post_step`, `hooks.on_error` — which the runner executes as bash steps with a fixed 30-second timeout, and every step's [`after`](yaml-format.md#a-command-after-a-step-after) | Sub-recipe (`type: recipe`) steps, which run in-process |
 
 #### Resolution order
 

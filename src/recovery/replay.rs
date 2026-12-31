@@ -31,6 +31,7 @@ pub fn probe(
     // Shell helpers can inspect the entire environment, use indirect expansion,
     // or read a context transport. Syntax alone cannot prove non-consumption.
     let opaque_shell = step.effective_type() == StepType::Bash
+        || step.after.is_some()
         || recipe.hooks.pre_step.is_some()
         || recipe.hooks.post_step.is_some();
     for (key, value) in ctx.data() {
@@ -126,7 +127,8 @@ pub fn finalize(
     if !matches!(
         result.status,
         crate::models::StepStatus::Completed | crate::models::StepStatus::Skipped
-    ) {
+    ) || result.after_failed
+    {
         probe.permitted = false;
     }
     let allowed = recipe.recovery.as_ref().map(|p| &p.persist.context);

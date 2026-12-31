@@ -65,13 +65,15 @@ resource (`name` required) always prevents replay. Hosts must perform admission
 before replaying any dependent steps. Recovery does not invent an authorization
 service or reuse old session receipts.
 
-Shell steps and steps with shell hooks conservatively depend on every semantic
+Shell steps and steps with shell hooks or an `after` conservatively depend on every semantic
 context input, including values consumed by helpers or indirect expansion.
 Direct references include `${RECIPE_VAR_input:-}`. Typed values, missing keys,
 and explicit null remain distinct. Every present dependency must have existing
 persistence permission; otherwise the work executes without a replayable
 completion. The runner never adds permissions automatically. The input coverage
 fingerprint changed, so older records without proven coverage rerun once.
+A restored step does not run its `after`. A step whose `after` failed leaves no
+replayable completion.
 
 Resources are `file` or `repository` with `path`, `artifact` with `path` and
 `context_key`, or `live` with `name`. The active Git checkout is automatically

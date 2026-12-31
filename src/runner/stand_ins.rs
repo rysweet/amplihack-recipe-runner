@@ -4,9 +4,10 @@
 //! An entry gives the step to the next one only when its turn failed on a usage
 //! or rate limit. Each entry is a fresh launch with the same prompt and inputs.
 
-use super::{RecipeRunner, ResolvedLaunch};
+use super::{RecipeRunner, ResolvedLaunch, after::Ran};
 use crate::adapters::{
-    Adapter, AgentLaunch, OVERFLOW_ENV, OVERFLOW_OFF, USAGE_LIMIT_WAIT_ENV, limit_reason,
+    Adapter, AgentLaunch, Ending, OVERFLOW_ENV, OVERFLOW_OFF, USAGE_LIMIT_WAIT_ENV, ending,
+    limit_reason,
 };
 use crate::context::RecipeContext;
 use crate::models::{
@@ -94,8 +95,9 @@ pub(super) fn resolve(
 impl<A: Adapter> RecipeRunner<A> {
     /// Launch an agent for a step, and its stand-ins after a limit.
     ///
-    /// Starts with the entry of the last turn in `turns`, so that a repair of
-    /// an answer goes to the entry that gave it. Adds one turn per launch.
+    /// Starts with the entry of the last turn in `ran`, so that a repair of
+    /// an answer goes to the entry that gave it. Adds one turn per launch and
+    /// notes how the last one ended.
     ///
     /// The launcher's usage wait and the short retries of a rate limit are off
     /// on every turn that another entry can follow, so that a limit comes back
@@ -106,10 +108,10 @@ impl<A: Adapter> RecipeRunner<A> {
         &self,
         resolved: &ResolvedLaunch,
         mut launch: AgentLaunch,
-        turns: &mut Vec<AgentTurn>,
+        ran: &mut Ran,
     ) -> anyhow::Result<String> {
         let last = resolved.stand_ins.len();
-        let mut entry = turns.last().map_or(0, |turn| turn.entry);
+        let mut entry = ran.turns.last().map_or(0, |turn| turn.entry);
         let mut reason = None;
         loop {
             let chosen = match entry {
@@ -149,12 +151,16 @@ impl<A: Adapter> RecipeRunner<A> {
                 );
             }
             self.listener.on_agent_turn(&launch.step_id, &turn);
-            turns.push(turn);
+            ran.turns.push(turn);
 
             let error = match self.adapter.execute_agent_launch(&launch) {
-                Ok(output) => return Ok(output),
+                Ok(output) => {
+                    ran.process = Ending::Exited(0);
+                    return Ok(output);
+                }
                 Err(error) => error,
             };
+            ran.process = ending(&error);
             self.terminal.observe(&error);
             reason = limit_reason(&error);
             if entry == last || reason.is_none() || self.terminal.is_terminal() {
@@ -224,10 +230,10 @@ mod tests {
             ..Default::default()
         };
         let launch = resolved.agent_launch("review", "hi".into(), ".", None);
-        let mut turns = Vec::new();
-        let error = runner.run_agent(&resolved, launch, &mut turns).unwrap_err();
+        let mut ran = Ran::default();
+        let error = runner.run_agent(&resolved, launch, &mut ran).unwrap_err();
         let text = format!("{error:#}");
-        assert_eq!(turns.len(), 1);
+        assert_eq!(ran.turns.len(), 1);
         assert!(text.contains("durable recovery failed"), "{text}");
         assert!(text.contains("You've hit your session limit"), "{text}");
         assert!(text.contains("stderr-log: kept.log"), "{text}");

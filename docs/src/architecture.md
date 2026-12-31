@@ -127,8 +127,9 @@ graph TD
       │    4. Dispatch: Bash │ Agent │ Sub-Recipe
       │    5. Optional JSON parse of output
       │    6. Store output in context
-      │    7. Write JSONL audit entry
+      │    7. Run the step's after command
       │    8. Run post_step / on_error hook
+      │    9. Write JSONL audit entry
       │
       ▼
  RecipeResult
@@ -196,6 +197,7 @@ invocations fail before execution or update effects. See the
    `step.id`) in the context for downstream templates.
 6. **Hooks** — `pre_step` runs before dispatch, `post_step` after success,
    `on_error` after failure. Hook commands are rendered through the context.
+   A step's own `after` runs before `post_step` or `on_error`.
 7. **Audit** — each step result is appended to a JSONL file
    (`<audit_dir>/<recipe>_<timestamp>.jsonl`).
 
@@ -385,7 +387,7 @@ The production adapter spawns subprocesses:
   single absolute path resolved in the parent process (see
   [Bash interpreter resolution](#bash-interpreter-resolution)). Lifecycle hooks
   (`pre_step`, `post_step`, `on_error`) take the same path, with a fixed 30 s
-  timeout.
+  timeout. So does a step's `after`, with the step's `timeout`.
 - **Agent steps** — dispatch by selected provider through `amplihack`.
   Claude-family CLIs get the system prompt through `--system-prompt-file` and
   the task on stdin behind a bare `-p`; Copilot gets a request to read a private
@@ -642,10 +644,11 @@ RecipeRunner::execute(recipe, user_context)
   │  │  6. parse JSON output (if parse_json, with retry)           │
   │  │  7. store output in context                                 │
   │  │  8. maybe_auto_stage (git add -A for agent steps)           │
-  │  │  9. run_hook(post_step) or run_hook(on_error)               │
-  │  │ 10. read return_to.when, then write JSONL audit entry       │
-  │  │ 11. fail-fast unless continue_on_error                      │
-  │  │ 12. return_to ──► go on from an earlier step if it held     │
+  │  │  9. run the step's after command, if the step was started   │
+  │  │ 10. run_hook(post_step) or run_hook(on_error)               │
+  │  │ 11. read return_to.when, then write JSONL audit entry       │
+  │  │ 12. fail-fast unless continue_on_error                      │
+  │  │ 13. return_to ──► go on from an earlier step if it held     │
   │  │                                                             │
   │  └─────────────────────────────────────────────────────────────┘
   │
@@ -684,6 +687,10 @@ Hooks are shell commands rendered through the context. `pre_step` runs before
 every step dispatch. `post_step` runs after a successful step. `on_error` runs
 after a failed step. Hook failures are logged but do not abort the recipe.
 A dry run (`--dry-run`) runs no hook; it logs each hook it would have run.
+
+A step's `after` is run by the `after` module from inside `execute_step`, or from the
+worker of a parallel bash step. The adapters report how a process ended in the type
+of their error, so the outcome is never read from a message.
 
 ### Returns
 

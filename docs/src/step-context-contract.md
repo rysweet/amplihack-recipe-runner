@@ -42,7 +42,9 @@ name constrains the other.
 ### Which launches carry the contract
 
 A bash step receives none of the three. A recipe step does not itself launch an
-agent, so its own dispatch receives none either.
+agent, so its own dispatch receives none either. The command in a step's
+[`after`](yaml-format.md#a-command-after-a-step-after) is no launch, but it receives
+`AMPLIHACK_STEP_ID` beside variables of its own.
 
 Three launches do carry the contract, and they are not identical:
 
@@ -163,8 +165,9 @@ The runner removes `AMPLIHACK_STEP_ID`, `AMPLIHACK_STEP_CONTEXT` and
 `AMPLIHACK_STEP_EFFORT` from the inherited environment **unconditionally**, on
 every child it spawns — agent and bash alike, and whatever the step declares.
 Only then does it insert the values the table above describes, which is why the
-removal is universal while the insertion is agent-only: a child that should
-receive nothing receives nothing, rather than inheriting it.
+removal is universal while the insertion is made only for agents and, for the id,
+for a step's `after`: a child that should receive nothing receives nothing, rather
+than inheriting it.
 
 This is a security control, not housekeeping. Without it, any process that can
 set an environment variable before the runner starts — a parent shell, a CI job
@@ -386,7 +389,8 @@ becoming a run-wide failure.
 `model` becomes an argv token, and argv is readable from `/proc/<pid>/cmdline`
 by other processes. Do not render a secret into `model:`. `effort` and the other
 two variables travel by environment, which is readable by the owning user only.
-That asymmetry is also why no `AMPLIHACK_STEP_MODEL` exists: `model` already has
+That asymmetry is also why an agent launch gets no `AMPLIHACK_STEP_MODEL`, which
+only the command in a step's `after` is told: `model` already has
 exactly one route to the launcher, and adding a second would mean two ways to
 say the same thing.
 
@@ -489,7 +493,7 @@ that a process was started with them.
 
 Recovery fingerprints the serialised step definition to decide whether a stored
 record still describes the step in front of it. `context_mode`, `effort`,
-`agent_binary`, `stand_ins` and `return_to` are part of that definition, so adding, changing or
+`agent_binary`, `stand_ins`, `return_to` and `after` are part of that definition, so adding, changing or
 removing one on a step changes its fingerprint: on the next resume the stored record no longer matches
 and the step re-executes. Make these edits between runs, not between a failure
 and its resume.
