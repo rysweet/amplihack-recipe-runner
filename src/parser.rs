@@ -4,6 +4,7 @@
 /// and step-type inference.
 use crate::discovery;
 use crate::models::{LaunchField, Recipe, StepContextMode, StepType, check_launch_value};
+use crate::runner::return_to::validate_returns;
 use crate::runner::sub_recipe_paths::validate_recipe_references;
 use log::{debug, info};
 use serde::de::DeserializeOwned;
@@ -57,6 +58,7 @@ const KNOWN_STEP_FIELDS: &[&str] = &[
     "env",
     "agent_binary",
     "stand_ins",
+    "return_to",
 ];
 
 /// Step fields that were honoured by earlier executors and are now ignored,
@@ -173,7 +175,9 @@ impl RecipeParser {
 
         validate_step_launch_fields(&recipe)?;
 
-        validate_recipe_references(&recipe).map_err(|error| ParseError::Invalid(error.message))?;
+        validate_recipe_references(&recipe)
+            .and_then(|()| validate_returns(&recipe))
+            .map_err(|error| ParseError::Invalid(error.message))?;
 
         if self.emit_field_warnings
             && let Ok(raw) = decode_recipe_document::<serde_yaml::Value>(yaml_content)
@@ -1359,6 +1363,10 @@ steps:
         let step = Step {
             agent_binary: Some("codex".into()),
             stand_ins: Some(serde_json::json!([{"model": "m"}])),
+            return_to: Some(crate::models::ReturnTo {
+                step: "w".into(),
+                when: "true".into(),
+            }),
             recovery: None,
             id: "x".into(),
             step_type: Some(StepType::Bash),

@@ -709,6 +709,69 @@ fn a_resume_in_the_second_pass_keeps_what_that_pass_had_finished() {
 }
 
 #[test]
+fn a_resume_makes_the_returns_to_two_steps_again() {
+    let host = Host::new();
+    let recipe = r#"
+name: two
+recovery: {version: 1, persist: {context: [x, y], outputs: [a, b, c, d]}}
+steps:
+  - id: a
+    command: echo "a {{recipe_pass}} [{{x}}{{y}}]" >> "$EVENTS"
+    recovery: {replay: reuse}
+  - id: b
+    command: echo "b {{recipe_pass}} [{{x}}{{y}}]" >> "$EVENTS"; echo b{{recipe_pass}}
+    output: x
+    recovery: {replay: reuse}
+    return_to: {step: a, when: recipe_pass == 1}
+  - id: c
+    command: echo "c {{recipe_pass}} [{{x}}{{y}}]" >> "$EVENTS"
+    recovery: {replay: reuse}
+  - id: d
+    command: echo "d {{recipe_pass}} [{{x}}{{y}}]" >> "$EVENTS"; if [ {{recipe_pass}} = 3 ] && [ -f "$FLAGS/limit" ]; then echo "You've hit your session limit" >&2; exit 1; fi; echo d{{recipe_pass}}
+    output: y
+    recovery: {replay: reuse}
+    return_to: {step: c, when: recipe_pass == 2}
+"#;
+    host.flag("limit", true);
+    let run = host.attempt("a", recipe);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(
+        host.events(),
+        [
+            "a 1 []",
+            "b 1 []",
+            "a 2 [b1]",
+            "b 2 [b1]",
+            "c 2 [b2]",
+            "d 2 [b2]",
+            "c 3 [b2d2]",
+            "d 3 [b2d2]"
+        ]
+    );
+    host.flag("limit", false);
+    let run = host.attempt("b", recipe);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(host.events(), ["d 3 [b2d2]"]);
+}
+
+#[test]
+fn a_recipe_without_a_policy_returns_in_a_recoverable_run() {
+    let host = Host::new();
+    let run = host.attempt(
+        "a",
+        r#"
+name: plain
+steps:
+  - {id: a, command: 'echo a >> "$EVENTS"'}
+  - {id: b, command: 'true', return_to: {step: a, when: recipe_pass < 3}}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(host.events(), ["a", "a", "a"]);
+    assert!(host.tree("a").get("returns").is_none());
+}
+
+#[test]
 fn a_changed_recipe_starts_from_its_first_pass() {
     let host = Host::new();
     host.flag("limit", true);

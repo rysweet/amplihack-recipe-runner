@@ -36,6 +36,14 @@ enum Operation {
         // transparent to serde, so the wire format is unchanged.
         record: Box<Record>,
     },
+    GoBack {
+        path: String,
+        steps: Vec<String>,
+        returns: Option<StoredReturns>,
+    },
+    Returns {
+        path: String,
+    },
     Attach {
         prefix: String,
     },
@@ -261,6 +269,26 @@ impl Client {
         })?;
         Ok(())
     }
+    /// Forget `steps` of the recipe at `path`, to which the run went back.
+    pub fn go_back(
+        &self,
+        path: String,
+        steps: Vec<String>,
+        returns: Option<StoredReturns>,
+    ) -> Result<()> {
+        self.call(Operation::GoBack {
+            path,
+            steps,
+            returns,
+        })?;
+        Ok(())
+    }
+    /// The returns that the recipe at `path` made before it was interrupted.
+    pub fn returns(&self, path: String) -> Result<Option<StoredReturns>> {
+        Ok(serde_json::from_value(
+            self.call(Operation::Returns { path })?,
+        )?)
+    }
     pub fn attach(&self, prefix: String) -> Result<Self> {
         Ok(serde_json::from_value(
             self.call(Operation::Attach { prefix })?,
@@ -364,6 +392,19 @@ fn serve(
                     );
                     store.commit(*record)?;
                     Ok(serde_json::Value::Null)
+                }
+                Operation::GoBack {
+                    path,
+                    steps,
+                    returns,
+                } => {
+                    ensure!(authorized(grant, &path), "outside invocation subtree");
+                    store.go_back(&path, &steps, returns)?;
+                    Ok(serde_json::Value::Null)
+                }
+                Operation::Returns { path } => {
+                    ensure!(authorized(grant, &path), "outside invocation subtree");
+                    Ok(serde_json::to_value(store.tree.returns.get(&path))?)
                 }
                 Operation::Attach { prefix } => {
                     ensure!(

@@ -284,6 +284,34 @@ pub struct Step {
     /// so that a bad value fails the step that owns it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stand_ins: Option<serde_json::Value>,
+    /// Go on from an earlier step of the same recipe when a condition holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_to: Option<ReturnTo>,
+}
+
+/// Where a step sends the run back to, and when.
+///
+/// There is no bound here: a recipe writes one in `when`, and every step of
+/// every pass counts towards [`RecursionConfig::max_total_steps`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReturnTo {
+    /// The id of an earlier step, outside any parallel group.
+    pub step: String,
+    /// Read over the context as a step's `condition` is, after the step and
+    /// its hook.
+    pub when: String,
+}
+
+impl fmt::Display for ReturnTo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "returns to '{}' if {}",
+            diagnostic_identifier(&self.step),
+            diagnostic_identifier(&self.when)
+        )
+    }
 }
 
 /// The prefix every name in a step's `env` map must begin with.
@@ -594,6 +622,9 @@ pub struct StepResult {
     /// runner gives it to later steps through the context.
     #[serde(skip)]
     pub answered_by: Option<usize>,
+    /// The step's `return_to`, in a dry run only: a dry run returns nowhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub return_to: Option<ReturnTo>,
 }
 
 impl Default for StepResult {
@@ -614,6 +645,7 @@ impl Default for StepResult {
             agent_binary: None,
             turns: Vec::new(),
             answered_by: None,
+            return_to: None,
         }
     }
 }
@@ -635,6 +667,9 @@ impl fmt::Display for StepResult {
         }
         if !self.error.is_empty() {
             write!(f, " -- error: {}", self.error)?;
+        }
+        if let Some(return_to) = &self.return_to {
+            write!(f, " -- {return_to}")?;
         }
         Ok(())
     }
@@ -813,6 +848,7 @@ mod tests {
             env: HashMap::new(),
             agent_binary: None,
             stand_ins: None,
+            return_to: None,
         };
         // Explicit type overrides all field-based inference
         assert_eq!(step.effective_type(), StepType::Bash);
@@ -848,6 +884,7 @@ mod tests {
             env: HashMap::new(),
             agent_binary: None,
             stand_ins: None,
+            return_to: None,
         };
         assert_eq!(step.effective_type(), StepType::Recipe);
     }
@@ -882,6 +919,7 @@ mod tests {
             env: HashMap::new(),
             agent_binary: None,
             stand_ins: None,
+            return_to: None,
         };
         assert_eq!(step.effective_type(), StepType::Agent);
     }
@@ -916,6 +954,7 @@ mod tests {
             env: HashMap::new(),
             agent_binary: None,
             stand_ins: None,
+            return_to: None,
         };
         assert_eq!(step.effective_type(), StepType::Agent);
     }
@@ -950,6 +989,7 @@ mod tests {
             env: HashMap::new(),
             agent_binary: None,
             stand_ins: None,
+            return_to: None,
         };
         // command + prompt → Bash (prompt alone would be Agent, but command presence wins)
         assert_eq!(step.effective_type(), StepType::Bash);
@@ -985,6 +1025,7 @@ mod tests {
             env: HashMap::new(),
             agent_binary: None,
             stand_ins: None,
+            return_to: None,
         };
         assert_eq!(step.effective_type(), StepType::Bash);
     }

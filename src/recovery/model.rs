@@ -152,6 +152,32 @@ pub struct Tree {
     pub records: Vec<Record>,
     pub repositories: BTreeMap<String, String>,
     pub report: Report,
+    /// The returns in force, by the invocation path of the recipe that made
+    /// them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub returns: BTreeMap<String, StoredReturns>,
+}
+/// The returns of one recipe that a resume makes again.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredReturns {
+    /// Fingerprint of the recipe that returned.
+    pub definition: String,
+    /// One entry for each target, in the order of the steps.
+    pub returns: Vec<StoredReturn>,
+}
+/// The latest return to one step.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredReturn {
+    pub step: String,
+    /// The number of the pass that the return began.
+    pub pass: u64,
+    /// What the return left different from the context in which the run first
+    /// came to the step.
+    pub changes: BTreeMap<String, Value>,
+    /// The step that wrote each value among the changes.
+    pub written_by: BTreeMap<String, String>,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]

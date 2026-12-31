@@ -5,7 +5,7 @@
 use crate::condition::{ConditionError, evaluate_condition};
 use regex::Regex;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -162,7 +162,19 @@ fn measure_env_byte_budget() -> usize {
 #[derive(Debug, Clone)]
 pub struct RecipeContext {
     data: HashMap<String, Value>,
+    /// The number of the pass that the runner put in the context: of this
+    /// recipe, or of the recipe that started it.
+    pass: Option<u64>,
+    /// Whether this recipe counts passes itself. Nothing else may then set
+    /// [`PASS_VARIABLE`].
+    counts_passes: bool,
+    /// Names that a return set to null and that nothing has set since.
+    cleared: BTreeSet<String>,
 }
+
+/// The context name that holds the number of the pass, in a recipe that has a
+/// step with `return_to`.
+pub(crate) const PASS_VARIABLE: &str = "recipe_pass";
 
 impl RecipeContext {
     pub fn new(initial: HashMap<String, Value>) -> Self {
@@ -170,7 +182,59 @@ impl RecipeContext {
             "RecipeContext::new: initializing with {} keys",
             initial.len()
         );
-        Self { data: initial }
+        Self {
+            data: initial,
+            pass: None,
+            counts_passes: false,
+            cleared: BTreeSet::new(),
+        }
+    }
+
+    /// Take over what `parent` knows of its passes, for a child recipe that
+    /// starts with the names of `parent`.
+    pub(crate) fn inherit_passes(&mut self, parent: &Self) {
+        self.pass = parent.pass;
+        self.cleared = parent
+            .cleared
+            .iter()
+            .filter(|key| self.data.get(*key) == Some(&Value::Null))
+            .cloned()
+            .collect();
+    }
+
+    /// Begin pass `number` of this recipe.
+    pub(crate) fn begin_pass(&mut self, number: u64) {
+        self.pass = Some(number);
+        self.counts_passes = true;
+        self.data.insert(PASS_VARIABLE.to_string(), number.into());
+    }
+
+    /// The number of the pass that the runner put in the context.
+    pub(crate) fn pass(&self) -> Option<u64> {
+        self.pass
+    }
+
+    fn is_own_pass(&self, key: &str) -> bool {
+        self.counts_passes && key == PASS_VARIABLE
+    }
+
+    /// Set `key` to null because the run went back before the step that set it.
+    pub(crate) fn clear(&mut self, key: &str) {
+        self.set(key, Value::Null);
+        self.cleared.insert(key.to_string());
+    }
+
+    /// Names that a return set to null and that nothing has set since.
+    pub(crate) fn cleared(&self) -> &BTreeSet<String> {
+        &self.cleared
+    }
+
+    /// Remove a name.
+    pub(crate) fn remove(&mut self, key: &str) {
+        if !self.is_own_pass(key) {
+            self.data.remove(key);
+            self.cleared.remove(key);
+        }
     }
 
     /// Retrieve a value by key, supporting dot notation for nested access.
@@ -184,9 +248,14 @@ impl RecipeContext {
         Some(current)
     }
 
-    /// Store a value at the top level of the context.
+    /// Store a value at the top level of the context. The number of the pass
+    /// stays as it is in a recipe that counts its passes.
     pub fn set(&mut self, key: &str, value: Value) {
         log::debug!("RecipeContext::set: key={:?}", key);
+        if self.is_own_pass(key) {
+            return;
+        }
+        self.cleared.remove(key);
         self.data.insert(key.to_string(), value);
     }
 

@@ -365,6 +365,10 @@ recipe-runner-rs deploy.yaml --dry-run --set environment=staging
 recipe-runner-rs deploy.yaml --dry-run --progress
 ```
 
+Each step appears once. A step with
+[`return_to`](yaml-format.md#going-back-to-an-earlier-step-return_to) shows its
+target and its condition, and the dry run does not return.
+
 ### `--no-auto-stage`
 
 Disable automatic git staging of file changes made during recipe execution. This applies to every step, including a step that sets `auto_stage: true`.

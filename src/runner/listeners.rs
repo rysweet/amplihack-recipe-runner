@@ -27,6 +27,11 @@ pub trait ExecutionListener {
     fn on_agent_turn(&self, step_id: &str, turn: &AgentTurn) {
         let _ = (step_id, turn);
     }
+    /// Called when step `from` sends the run back to step `to`, which begins
+    /// pass `pass`.
+    fn on_return(&self, from: &str, to: &str, pass: u64) {
+        let _ = (from, to, pass);
+    }
     /// Called when a step produces output (line by line).
     fn on_output(&self, step_id: &str, line: &str) {
         let _ = (step_id, line);
@@ -79,6 +84,13 @@ impl ExecutionListener for StderrListener {
             icon,
             diagnostic_identifier(&result.step_id),
             dur
+        );
+    }
+    fn on_return(&self, from: &str, to: &str, pass: u64) {
+        eprintln!(
+            "↩ {} → {} (pass {pass})",
+            diagnostic_identifier(from),
+            diagnostic_identifier(to)
         );
     }
 }
@@ -203,6 +215,17 @@ impl ExecutionListener for FileLogListener {
         event["step"] = json!(step_id);
         event["ts"] = json!(Self::timestamp());
         self.write_event(&event);
+    }
+
+    fn on_return(&self, from: &str, to: &str, pass: u64) {
+        StderrListener.on_return(from, to, pass);
+        self.write_event(&json!({
+            "type": "return",
+            "from": from,
+            "to": to,
+            "pass": pass,
+            "ts": Self::timestamp(),
+        }));
     }
 
     fn on_output(&self, step_id: &str, line: &str) {
