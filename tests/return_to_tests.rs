@@ -478,6 +478,70 @@ steps:
     }
 }
 
+/// An agent recovers a step beneath the returning one. Only what the failed recipe,
+/// or one that it starts, can set is no longer known. The rest carries over.
+#[test]
+fn a_recovery_beneath_a_returning_child_leaves_the_other_values() {
+    let host = Host::new();
+    host.agent("echo 'STATUS: COMPLETE'");
+    host.recipe(
+        "decide",
+        "name: decide\nsteps:\n  - {id: decide, command: echo again, output: next}\n",
+    );
+    host.recipe(
+        "wrapper",
+        r#"
+name: wrapper
+steps:
+  - {id: find, command: echo bug, output: findings, condition: recipe_pass == 1}
+  - {id: inner, recipe: check, recovery_on_failure: true}
+  - {id: note, command: 'echo "note [{{findings}}] [{{next}}]" >> "$EVENTS"'}
+"#,
+    );
+    // The failed recipe sets the name itself, starts a recipe that does, or
+    // starts one whose name is known only when the step runs.
+    for (last, findings) in [
+        ("{id: last, command: echo again, output: next}", "bug"),
+        ("{id: last, recipe: decide}", "bug"),
+        ("{id: last, recipe: '{{which}}'}", ""),
+    ] {
+        host.recipe(
+            "check",
+            &format!(
+                r#"
+name: check
+steps:
+  - {{id: try, command: 'test {{{{recipe_pass}}}} = 1'}}
+  - {last}
+"#
+            ),
+        );
+        let run = host.json(
+            r#"
+name: parent
+context: {which: decide}
+recursion: {max_total_steps: 20}
+steps:
+  - {id: start, command: 'echo start >> "$EVENTS"'}
+  - {id: check, recipe: wrapper, return_to: {step: start, when: "next == 'again'"}}
+  - {id: end, command: 'echo "end [{{findings}}]" >> "$EVENTS"'}
+"#,
+        );
+        assert_eq!(run.code, Some(0), "{last}: {}", run.stderr);
+        assert_eq!(
+            host.events(),
+            [
+                "start".to_string(),
+                "note [bug] [again]".to_string(),
+                "start".to_string(),
+                format!("note [{findings}] []"),
+                format!("end [{findings}]"),
+            ],
+            "{last}"
+        );
+    }
+}
+
 /// A name without a default carries over, and the step's own `context` can hand
 /// the child what it decided before, also for a name with a default.
 #[test]

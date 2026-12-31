@@ -267,9 +267,11 @@ impl RecipeContext {
     }
 
     /// Set to null what the running step wrote in an earlier pass and nothing has
-    /// set since.
-    pub(crate) fn clear_earlier(&mut self) {
-        let kept = self.kept.iter().filter(|(_, earlier)| **earlier);
+    /// set since. With `among`, only those of its names.
+    pub(crate) fn clear_earlier(&mut self, among: Option<&BTreeSet<String>>) {
+        let kept = self.kept.iter().filter(|(name, earlier)| {
+            **earlier && among.is_none_or(|names| names.contains(name.as_str()))
+        });
         let names: Vec<String> = kept.map(|(name, _)| name.clone()).collect();
         for name in names {
             self.clear(&name);

@@ -813,9 +813,17 @@ Two rules follow for a name that more than one place sets:
 
 The returning step keeps its output and what its child exported, so the earlier steps
 can read why the run came back. These become `null` when the step is skipped or fails
-in a later pass. They also become `null` when its child fails and an agent recovers the
-step (`recovery_on_failure`): nothing is exported from the failed child, so `when` does
-not read the earlier decision again.
+in a later pass.
+
+When a child recipe fails in a later pass and an agent recovers its step
+(`recovery_on_failure`), nothing is exported from the failed child. The names that this
+child can set then become `null`, so `when` does not read the earlier decision again.
+These are the names in its `context`, the outputs of its steps, the names that the step
+hands to it with a new value, and the same of the recipes that it starts. Other names
+that the returning step kept stay as they are. When the child starts a recipe whose name
+is a template, or one that cannot be read, the runner does not know the names, and all
+that the returning step kept become `null`. The same holds for a recovery beneath the
+returning step's child.
 
 When a child recipe starts in a later pass, two kinds of name give way to the default
 in the child's own `context`: a name that a return set to `null`, and a name that the

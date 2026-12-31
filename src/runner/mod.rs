@@ -29,7 +29,7 @@ use crate::parser::{RecipeParser, resolve_extends};
 use log::{error, info, warn};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -224,6 +224,15 @@ fn is_answering_entry(value: &Value) -> bool {
                 .iter()
                 .all(|key| map.contains_key(*key))
     })
+}
+
+/// The names to which the `context` of a recipe step gives a value of its own. One
+/// that it hands on as it is does not count.
+fn names_handed_to_child(step: &Step) -> impl Iterator<Item = String> {
+    let given = step.sub_context.iter().flatten();
+    given
+        .filter(|(name, value)| value.as_str() != Some(&format!("{{{{{name}}}}}")))
+        .map(|(name, _)| name.clone())
 }
 
 /// The variables of a bash step or hook. `program` is the one that a parent
@@ -1959,9 +1968,12 @@ impl<A: Adapter> RecipeRunner<A> {
                                 || output.to_lowercase().contains("recovered")) =>
                     {
                         info!("Sub-recipe{label} recovered via agent");
-                        // The child did not end, so what the step wrote in an
-                        // earlier pass is no decision of this one.
-                        ctx.clear_earlier();
+                        // The child did not end, so what it set in an earlier
+                        // pass is no decision of this one. Other names stay.
+                        let mut names: BTreeSet<_> = names_handed_to_child(step).collect();
+                        let known =
+                            self.names_set_by(&sub_recipe, &mut BTreeSet::new(), &mut names);
+                        ctx.clear_earlier(known.then_some(&names));
                         return Ok(output);
                     }
                     _ => {
@@ -2002,6 +2014,41 @@ impl<A: Adapter> RecipeRunner<A> {
             current_depth + 1
         );
         Ok(format!("{}", sub_result))
+    }
+
+    /// Collect the names that `recipe` can set in the context of the step that
+    /// starts it, with those of the recipes that it starts. Returns `false` when
+    /// one of these cannot be read, or is named only when its step runs.
+    fn names_set_by(
+        &self,
+        recipe: &Recipe,
+        seen: &mut BTreeSet<String>,
+        names: &mut BTreeSet<String>,
+    ) -> bool {
+        names.extend(recipe.context.keys().cloned());
+        recipe.steps.iter().all(|step| {
+            if let Some(output) = &step.output {
+                names.extend([output.clone(), format!("{output}_answered_by")]);
+            }
+            let Some(name) = &step.recipe else {
+                return true;
+            };
+            names.extend(names_handed_to_child(step));
+            if crate::context::contains_template_expression(name) {
+                return false;
+            }
+            if !seen.insert(name.clone()) {
+                return true;
+            }
+            let child = self.find_recipe_path(name).and_then(|path| {
+                let mut child = RecipeParser::new().parse_file(Path::new(&path)).ok()?;
+                if child.extends.is_some() {
+                    resolve_extends(&mut child, &self.recipe_search_dirs).ok()?;
+                }
+                Some(child)
+            });
+            child.is_some_and(|child| self.names_set_by(&child, seen, names))
+        })
     }
 
     fn describe_sub_recipe_failure(&self, sub_result: &RecipeResult) -> String {
