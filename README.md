@@ -77,6 +77,8 @@ Run `cargo test` for current test counts.
 | Pre/post/on_error hooks | Shell commands at step lifecycle events |
 | Discovery caching | TTL-based cache for recipe discovery |
 | Parallel step execution | `parallel_group` with `std::thread::scope` |
+| Program of a step | `agent_binary` runs one agent step, or the child run of a recipe step, with another agent program |
+| Stand-ins for a step | `stand_ins` lists who takes an agent step next after a usage or rate limit |
 | Recipe composition | `extends` for single-level recipe inheritance |
 | Property-based testing | proptest fuzz for conditions, templates, parser |
 

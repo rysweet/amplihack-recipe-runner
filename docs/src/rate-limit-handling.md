@@ -40,7 +40,9 @@ same step with bounded exponential backoff before giving up with a clear error.
    - **Rate-limit signal** and retries remain → log a loud banner, **sleep** the
      backoff delay, then **retry the same step**.
 4. **Bound the work.** After the configured number of retries is exhausted, the
-   runner stops and **fails explicitly** — it never loops forever.
+   runner stops and **fails explicitly** — it never loops forever. A step with
+   [`stand_ins`](yaml-format.md#stand-ins-for-a-step-stand_ins) then goes to its
+   next entry, which has the same bounded retries.
 
 Rate-limit handling bounds executions to `1 + max_retries` per adapter call;
 recipe JSON repair can invoke the adapter again. The timeout applies separately
@@ -181,4 +183,5 @@ No. The message only hints "under a minute," so the runner uses the configured
 **Will it change my model without asking?**
 Only for Claude/Copilot if you opt in with
 `AMPLIHACK_RATELIMIT_FALLBACK_AUTO_MODEL`, and only on the final retry attempt.
-Codex never receives an implicit `auto` model.
+Codex never receives an implicit `auto` model. A step's `stand_ins` can name another
+model or program, and the step's record lists each turn.

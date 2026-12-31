@@ -65,6 +65,8 @@ step.
 | `context_mode`      | string          | no       | —       | Agent steps only; the one accepted value is `minimal`, which asks the launcher to start the step lightweight (see below) |
 | `effort`            | string          | no       | —       | Reasoning-effort hint, rendered as a template and passed to the launcher verbatim (see below) |
 | `env`               | map of strings  | no       | `{}`    | Agent steps only; `AMPLIHACK_` launch settings added to the agent's environment as written (see below) |
+| `agent_binary`      | string          | no       | —       | Program that runs an agent step, or the child run of a recipe step; rendered as a template (see below) |
+| `stand_ins`         | list of maps, or text | no | —       | Agent steps only; who takes the step next after a usage or rate limit (see below) |
 | `recipe`            | string          | no       | —       | Sub-recipe name (recipe steps)                           |
 | `recovery_on_failure` | bool            | no       | `false` | Attempt agentic recovery if sub-recipe fails (see below) |
 | `context`           | map             | no       | —       | Context overrides passed to sub-recipe                   |
@@ -532,6 +534,154 @@ same way.
 A step without `env` runs exactly as before, and its recovery fingerprint is
 unchanged. Adding, changing or removing `env` changes the step definition that
 recovery fingerprints, so the step runs again on the next resume.
+
+## Program of a Step (`agent_binary`)
+
+`agent_binary` names the program that runs one agent step. The other steps keep
+the program of the run, which [`--agent-binary`](cli-reference.md#--agent-binary-provider)
+chooses:
+
+```yaml
+context:
+  reviewer: codex
+
+steps:
+  - id: implement
+    agent: builder
+    prompt: "Implement {{task_description}}"
+
+  - id: review
+    agent: reviewer
+    prompt: "Review the change"
+    agent_binary: "{{reviewer}}"
+```
+
+The value is rendered and trimmed as `model` is. An absent or empty value means
+the program of the run. The accepted names are the agents that amplihack
+launches: `agy`, `amplifier`, `claude`, `codex`, `copilot` and `gemini`. Any
+other name fails the step before anything is launched. The error names the step
+and does not repeat the value. `continue_on_error` applies as for any failure.
+
+The program decides how the prompt is delivered and which arguments are passed,
+exactly as when the whole run uses it. The step's agent has the program in
+`AMPLIHACK_AGENT_BINARY`, so that a hook or a nested run resolves the same one.
+
+`model` is passed on as written. A model name that one program knows may mean
+nothing to another, so a step that names its program usually names its model too.
+
+On a **recipe step**, `agent_binary` is the program of the child run:
+
+- the child's agent steps that name no program use it;
+- a recipe step in the child passes it on, unless it names another;
+- the child's bash steps and hooks have it in `AMPLIHACK_AGENT_BINARY`;
+- the recovery agent of `recovery_on_failure` uses it.
+
+The parent's later steps use the program of the parent again. On a bash step the
+field is not read.
+
+A step's program is part of what recovery compares. When a run is resumed, a step
+whose program is unchanged keeps its recorded answer. A step whose program
+changed runs again, also when the change was made on the recipe step above it.
+
+## Stand-ins for a Step (`stand_ins`)
+
+`stand_ins` is an ordered list of who takes an agent step next when a usage or
+rate limit turns the step's own configuration away:
+
+```yaml
+- id: review
+  agent: reviewer
+  prompt: "Review the change"
+  model: opus
+  effort: high
+  output: verdict
+  stand_ins:
+    - model: sonnet
+    - agent_binary: copilot
+      model: gpt-5
+```
+
+Each entry has the optional keys `agent_binary`, `model` and `effort`. A key that
+is left out, or is empty, takes the value of the step. In the example the first
+stand-in is the step's program with `sonnet`, and both stand-ins use the effort
+`high`.
+
+The step's own configuration takes the first turn. A stand-in is taken only when
+the turn before it **failed** and the runner reads that failure as one of these:
+
+- a usage limit, when the client reports that a session or usage limit is
+  reached;
+- a rate limit that is still there after the
+  [short retries](rate-limit-handling.md), which come first and are unchanged.
+
+A Codex turn whose allowance is spent is reported as a general failure, so it
+does not give the step to a stand-in. A Codex rate limit does.
+
+Any other failure ends the step. A successful answer that mentions a limit is an
+answer. Each entry is tried once, as a fresh session with the same prompt. When
+every entry meets a limit, the failure of the last one ends the step.
+
+### The usage wait
+
+The launcher can wait for a spent allowance to return. On every turn that another
+entry can follow, the runner starts the agent with
+`AMPLIHACK_USAGE_LIMIT_WAIT=0`, also when the step's `env` sets that variable.
+The limit then comes back as a failure and the next entry can take the step. The
+last entry keeps the usual wait, and so does a step without `stand_ins`.
+
+### Passing the whole list in
+
+`stand_ins` can be text. The text is rendered, and the result is read as a JSON
+list. Empty text or an empty list means no stand-ins:
+
+```yaml
+context:
+  review_stand_ins: ""
+
+steps:
+  - id: review
+    agent: reviewer
+    prompt: "Review the change"
+    stand_ins: "{{review_stand_ins}}"
+```
+
+```bash
+recipe-runner-rs review.yaml \
+  --set 'review_stand_ins=[{"model": "sonnet"}, {"agent_binary": "copilot"}]'
+```
+
+In a list written in the recipe, each value is rendered. Values in a list that
+came from the context are used as they are and not rendered again.
+
+The whole list is checked before the first launch. A result that is not a list of
+maps, another key, a value that is not text, an unknown program, or a `model` or
+`effort` that would be refused on the step fails the step, and nothing is
+launched. `stand_ins` on a bash step or a recipe step is an error when the recipe
+is loaded.
+
+### Who answered
+
+A step with stand-ins and an `output` name also sets `<output>_answered_by` for
+later steps. It is a map with the keys `entry`, `agent_binary`, `model` and
+`effort`. `entry` is `0` for the step itself and `1` for its first stand-in. A
+value that was not set is `null`:
+
+```yaml
+- id: note
+  condition: "verdict_answered_by['entry'] > 0"
+  command: echo "A stand-in reviewed this:" {{verdict_answered_by}}
+```
+
+The variable is set only when the step has at least one stand-in, whether or not
+one was needed. A recipe that uses `recovery` lists the variable under
+`persist.context` beside the output, or the step is not reused.
+
+The [record of the step](step-context-contract.md#step-records) lists every turn
+and the reason for each stand-in. The log that `--progress` writes has one
+`agent_turn` event for each agent launch.
+
+With `parse_json`, the repair of an answer goes to the entry that gave it. If that
+entry then meets a limit, the entries after it can take the repair.
 
 ---
 

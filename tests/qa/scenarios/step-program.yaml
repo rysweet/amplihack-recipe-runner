@@ -1,0 +1,24 @@
+name: Program and stand-ins of an agent step
+description: Run the candidate CLI with a small stand-in launcher. One step names its program, one goes to a stand-in after a usage limit, and an unknown program is refused before a launch (requires bash, diff, grep and mktemp).
+version: "1.0.0"
+config:
+  timeout: 60000
+  retries: 0
+  parallel: false
+environment:
+  requires: [RECIPE_RUNNER_QA_BINARY]
+agents:
+  - name: cli-agent
+    type: cli
+    config:
+      defaultTimeout: 60000
+steps:
+  - name: Candidate step programs
+    agent: cli-agent
+    action: execute_command
+    target: bash tests/qa/step-program.sh
+    timeout: 60000
+assertions: []
+metadata:
+  tags: [recipe-runner, agent-binary, stand-ins]
+  priority: high
