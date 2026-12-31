@@ -365,6 +365,10 @@ recipe-runner-rs deploy.yaml --dry-run --set environment=staging
 recipe-runner-rs deploy.yaml --dry-run --progress
 ```
 
+Each step appears once. A step with
+[`return_to`](yaml-format.md#going-back-to-an-earlier-step-return_to) shows its
+target and its condition, and the dry run does not return.
+
 ### `--no-auto-stage`
 
 Disable automatic git staging of file changes made during recipe execution. This applies to every step, including a step that sets `auto_stage: true`.
@@ -389,6 +393,11 @@ step, and a `model:` or `effort:` written out in full whose trimmed shape could
 never reach a launcher — a leading `-`, whitespace, a control or format
 character, or more than 256 bytes. Each is a parse error naming the step, and
 the command exits `2`.
+
+For a recipe with `extends`, the targets of `return_to` are checked with the steps of
+the base recipe, which is looked for in the directories given with `-R`. A recipe that
+holds a `return_to` and whose base is not found there is an error too, as it is in a
+run.
 
 Two kinds of value are outside what this reports. A `model:` or `effort:`
 holding a `{{…}}` [placeholder](#template-references) is **not** checked here:

@@ -1,7 +1,7 @@
 //! Typed replay helpers used by the existing execution loops.
 use super::{ipc::Client, model::*, resources};
 use crate::{
-    context::RecipeContext,
+    context::{PASS_VARIABLE, RecipeContext},
     models::{Recipe, Step, StepResult, StepType},
 };
 use anyhow::Result;
@@ -41,9 +41,17 @@ pub fn probe(
             || text.contains(&format!("$RECIPE_VAR_{key}"))
             || text.contains(&format!("${{RECIPE_VAR_{key}"))
             || step.condition.as_ref().is_some_and(|c| c.contains(key))
+            || step
+                .return_to
+                .as_ref()
+                .is_some_and(|r| r.when.contains(key))
             || step.effective_type() == StepType::Recipe;
         if used {
-            if policy.is_some_and(|p| p.persist.context.contains(key)) {
+            // The number of the pass is the runner's own, so it needs no
+            // permission. A value of the recipe under that name does.
+            let is_pass =
+                key == PASS_VARIABLE && ctx.pass().is_some_and(|pass| *value == json!(pass));
+            if is_pass || policy.is_some_and(|p| p.persist.context.contains(key)) {
                 inputs.insert(key.clone(), value.clone());
             } else {
                 permitted = false;
@@ -98,18 +106,12 @@ pub fn probe(
     })
 }
 pub fn apply(ctx: &mut RecipeContext, record: &Record) {
-    let mut data = ctx.to_map();
     for (k, v) in &record.delta {
         match v {
-            ContextChange::Assign { value } => {
-                data.insert(k.clone(), value.clone());
-            }
-            ContextChange::Remove => {
-                data.remove(k);
-            }
+            ContextChange::Assign { value } => ctx.set(k, value.clone()),
+            ContextChange::Remove => ctx.remove(k),
         }
     }
-    *ctx = RecipeContext::new(data);
 }
 pub fn finalize(
     client: &Client,
@@ -130,7 +132,7 @@ pub fn finalize(
     let allowed = recipe.recovery.as_ref().map(|p| &p.persist.context);
     let mut delta = BTreeMap::new();
     for (key, value) in after.data() {
-        if before.data().get(key) != Some(value) {
+        if before.data().get(key) != Some(value) || after.set_again_since(before, key) {
             if !allowed.is_some_and(|a| a.contains(key)) {
                 probe.permitted = false;
             } else {

@@ -502,8 +502,13 @@ fn run() -> i32 {
             } else {
                 ""
             };
+            let ret = step
+                .return_to
+                .as_ref()
+                .map(|r| format!(" ({r})"))
+                .unwrap_or_default();
             println!(
-                "  {:>3}. [{:<6}] {}{}{}{}{}",
+                "  {:>3}. [{:<6}] {}{}{}{}{}{}",
                 recipe
                     .steps
                     .iter()
@@ -515,7 +520,8 @@ fn run() -> i32 {
                 cond,
                 out,
                 pj,
-                coe
+                coe,
+                ret
             );
         }
         return exit_codes::SUCCESS;
@@ -523,6 +529,11 @@ fn run() -> i32 {
 
     // --validate-only: parse + validate
     if cli.validate_only {
+        let search_dirs: Vec<PathBuf> = cli.recipe_dirs.iter().map(PathBuf::from).collect();
+        if let Err(e) = parser.validate_inherited_returns(&recipe, &search_dirs) {
+            eprintln!("Error: Failed to parse recipe: {}", e);
+            return exit_codes::PARSE_ERROR;
+        }
         let yaml_content = match std::fs::read_to_string(&resolved_path) {
             Ok(s) => s,
             Err(e) => {

@@ -6,6 +6,7 @@
 pub mod audit;
 pub mod json_parser;
 pub mod listeners;
+pub(crate) mod return_to;
 mod stand_ins;
 pub mod sub_recipe_paths;
 mod terminal;
@@ -17,7 +18,7 @@ pub(crate) mod cleanup_test_observer;
 use crate::adapters::cli_subprocess::{BashFailure, BashStdoutDiagnostic};
 use crate::adapters::{Adapter, AgentLaunch};
 use crate::agent_resolver::{AgentResolveError, AgentResolver};
-use crate::context::RecipeContext;
+use crate::context::{PASS_VARIABLE, RecipeContext};
 use crate::discovery;
 use crate::models::{
     AgentTurn, LaunchField, Recipe, RecipeResult, Step, StepContextMode, StepExecutionError,
@@ -28,7 +29,7 @@ use crate::parser::{RecipeParser, resolve_extends};
 use log::{error, info, warn};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -38,6 +39,7 @@ use crate::models::DEFAULT_MAX_DEPTH;
 
 use json_parser::parse_json_output;
 pub use listeners::{ExecutionListener, FileLogListener, NullListener, StderrListener};
+use return_to::Returns;
 
 /// Maximum number of threads to spawn per parallel group.
 const MAX_PARALLEL_STEPS: usize = 50;
@@ -224,6 +226,15 @@ fn is_answering_entry(value: &Value) -> bool {
     })
 }
 
+/// The names to which the `context` of a recipe step gives a value of its own. One
+/// that it hands on as it is does not count.
+fn names_handed_to_child(step: &Step) -> impl Iterator<Item = String> {
+    let given = step.sub_context.iter().flatten();
+    given
+        .filter(|(name, value)| value.as_str() != Some(&format!("{{{{{name}}}}}")))
+        .map(|(name, _)| name.clone())
+}
+
 /// The variables of a bash step or hook. `program` is the one that a parent
 /// recipe step named, so that a nested run in the script resolves the same one.
 fn bash_env(ctx: &RecipeContext, program: Option<&str>) -> HashMap<String, String> {
@@ -294,6 +305,10 @@ pub struct RecipeRunner<A: Adapter> {
     listener: Box<dyn ExecutionListener>,
     /// Step IDs to skip (already completed in a prior run).
     resume_completed: Vec<String>,
+    /// The pass in which the prior run saved its checkpoint.
+    resume_pass: Option<u64>,
+    /// Which step wrote each name before the prior run saved its checkpoint.
+    resume_written_by: BTreeMap<String, Option<String>>,
     /// Whether to save checkpoints after each step.
     save_checkpoints: bool,
     #[cfg(unix)]
@@ -331,6 +346,8 @@ impl<A: Adapter> RecipeRunner<A> {
             exclude_tags: Vec::new(),
             listener: Box::new(NullListener),
             resume_completed: Vec::new(),
+            resume_pass: None,
+            resume_written_by: BTreeMap::new(),
             save_checkpoints: false,
             #[cfg(unix)]
             recovery: None,
@@ -462,6 +479,11 @@ impl<A: Adapter> RecipeRunner<A> {
             checkpoint.completed_steps.len()
         );
         self.resume_completed = checkpoint.completed_steps.clone();
+        self.resume_pass = checkpoint
+            .context
+            .get(PASS_VARIABLE)
+            .and_then(Value::as_u64);
+        self.resume_written_by = checkpoint.written_by.clone();
         self
     }
 
@@ -569,7 +591,7 @@ impl<A: Adapter> RecipeRunner<A> {
                 format!("{}/{}", client.prefix, recipe.name)
             };
         }
-        self.run_steps(&recipe, user_context)
+        self.run_steps(&recipe, user_context, None)
     }
 
     /// Core step execution loop shared by `execute()` and `execute_with_depth()`.
@@ -580,10 +602,13 @@ impl<A: Adapter> RecipeRunner<A> {
         &self,
         recipe: &Recipe,
         user_context: Option<HashMap<String, Value>>,
+        mut parent: Option<&mut RecipeContext>,
     ) -> RecipeResult {
         // Validate the whole effective recipe before any execution side effects,
         // including for programmatically constructed and inherited recipes.
-        if let Err(error) = sub_recipe_paths::validate_recipe_references(recipe) {
+        if let Err(error) = sub_recipe_paths::validate_recipe_references(recipe)
+            .and_then(|()| return_to::validate_returns(recipe))
+        {
             error!("{}", error.message);
             return RecipeResult {
                 recipe_name: recipe.name.clone(),
@@ -612,9 +637,38 @@ impl<A: Adapter> RecipeRunner<A> {
             initial.extend(uc);
         }
         let mut ctx = RecipeContext::new(initial);
+        if let Some(parent) = &parent {
+            ctx.inherit_passes(parent);
+        }
+        let mut returns = Returns::new(recipe);
+        if let Some(returns) = &mut returns {
+            // A checkpoint is of the top recipe.
+            let top = self.depth.get() == 0;
+            ctx.begin_pass(self.resume_pass.filter(|_| top).unwrap_or(1));
+            if top {
+                returns.resume(&self.resume_written_by, &mut ctx);
+            }
+        }
+        #[cfg(unix)]
+        if let Some(returns) = &mut returns
+            && let Err(error) = self.load_returns(recipe, returns)
+        {
+            return RecipeResult {
+                recipe_name: recipe.name.clone(),
+                success: false,
+                step_results: vec![recovery_failure(&recipe.steps[0], error)],
+                context: ctx.to_map(),
+                duration: Some(start.elapsed()),
+            };
+        }
 
         let mut step_results = Vec::new();
         let mut success = true;
+        let mut resume_completed = self.resume_completed.clone();
+        // The completed steps that a return left standing, and the first step
+        // result after that return.
+        let mut standing: Vec<String> = Vec::new();
+        let mut since_return = 0;
 
         let audit_file = self.open_audit_log(&recipe.name);
         if self.require_audit && audit_file.is_none() {
@@ -649,6 +703,7 @@ impl<A: Adapter> RecipeRunner<A> {
                     step_idx += 1;
                 }
                 let group_steps: Vec<&Step> = recipe.steps[group_start..step_idx].iter().collect();
+                let results_before = step_results.len();
 
                 if self.total_steps.get() >= self.max_total_steps.get() {
                     error!(
@@ -688,6 +743,13 @@ impl<A: Adapter> RecipeRunner<A> {
                         success = false;
                         break;
                     }
+                    note_group(
+                        &mut returns,
+                        group_start,
+                        &group_steps,
+                        &step_results[results_before..],
+                        &mut ctx,
+                    );
                     continue;
                 }
 
@@ -752,8 +814,18 @@ impl<A: Adapter> RecipeRunner<A> {
                     success = false;
                     break;
                 }
+                note_group(
+                    &mut returns,
+                    group_start,
+                    &group_steps,
+                    &step_results[results_before..],
+                    &mut ctx,
+                );
             } else {
                 let step = &recipe.steps[step_idx];
+                if let Some(returns) = &mut returns {
+                    returns.arrive(step_idx, &mut ctx);
+                }
 
                 if self.total_steps.get() >= self.max_total_steps.get() {
                     error!(
@@ -793,7 +865,7 @@ impl<A: Adapter> RecipeRunner<A> {
                 }
 
                 // Resume support: skip steps already completed in a prior run
-                if self.resume_completed.contains(&step.id) {
+                if resume_completed.contains(&step.id) {
                     info!(
                         "Skipping step '{}': already completed (resume)",
                         diagnostic_identifier(&step.id)
@@ -810,7 +882,9 @@ impl<A: Adapter> RecipeRunner<A> {
                     continue;
                 }
 
-                #[cfg(unix)]
+                if let Some(returns) = &mut returns {
+                    returns.starts(step_idx, &mut ctx);
+                }
                 let before = ctx.clone();
                 #[cfg(unix)]
                 let recovery_probe = match self.recovery_probe(recipe, step, step_idx, &ctx) {
@@ -826,6 +900,10 @@ impl<A: Adapter> RecipeRunner<A> {
                     match client.begin(probe.clone()) {
                         Ok(Some(record)) => {
                             crate::recovery::replay::apply(&mut ctx, &record);
+                            if let Some(returns) = &mut returns {
+                                returns.ended(step_idx, record.result.status, &before, &mut ctx);
+                                returns.settle(&mut ctx);
+                            }
                             self.total_steps
                                 .set(self.total_steps.get() + 1 + record.descendants.len() as u32);
                             step_results.push(record.result);
@@ -841,7 +919,7 @@ impl<A: Adapter> RecipeRunner<A> {
                     }
                 }
                 #[cfg(unix)]
-                let _recovery_scope = match self.recovery_scope(step) {
+                let recovery_scope = match self.recovery_scope(step) {
                     Ok(scope) => scope,
                     Err(error) => {
                         step_results.push(recovery_failure(step, error));
@@ -855,6 +933,9 @@ impl<A: Adapter> RecipeRunner<A> {
 
                 let mut result = self.execute_step(step, &mut ctx);
                 self.total_steps.set(self.total_steps.get() + 1);
+                if let Some(returns) = &mut returns {
+                    returns.ended(step_idx, result.status, &before, &mut ctx);
+                }
 
                 let failed = result.status == StepStatus::Failed;
 
@@ -865,12 +946,29 @@ impl<A: Adapter> RecipeRunner<A> {
                 };
 
                 self.terminal.apply(&mut result);
+                let mut return_to = None;
+                if !self.terminal.is_terminal() {
+                    match return_to::wanted(step, &result, &ctx) {
+                        Ok(wanted) => return_to = wanted,
+                        Err(reason) => {
+                            error!("{reason}");
+                            if !result.error.is_empty() {
+                                result.error.push('\n');
+                            }
+                            result.error.push_str(&reason);
+                            result.status = StepStatus::Failed;
+                        }
+                    }
+                }
                 let audit_failed = self.audit_entry_failed(&audit_file, &mut result);
                 let failed = result.status == StepStatus::Failed;
                 self.listener.on_step_complete(&result);
 
+                // A step that sends the run back runs again, so it leaves
+                // neither a record nor a checkpoint entry.
                 #[cfg(unix)]
                 if !failed
+                    && return_to.is_none()
                     && !self.dry_run
                     && let (Some(client), Some(probe)) = (
                         &self.recovery,
@@ -894,23 +992,16 @@ impl<A: Adapter> RecipeRunner<A> {
                     break;
                 }
 
+                if let Some(returns) = &mut returns {
+                    returns.settle(&mut ctx);
+                }
+
                 // Save checkpoint after each step for resume-on-failure
-                if self.save_checkpoints && !failed {
-                    let completed: Vec<String> = step_results
-                        .iter()
-                        .filter(|r| r.status == StepStatus::Completed)
-                        .map(|r| r.step_id.clone())
-                        .chain(std::iter::once(step.id.clone()))
-                        .collect();
-                    let checkpoint = crate::models::RecipeCheckpoint {
-                        recipe_name: recipe.name.clone(),
-                        completed_steps: completed,
-                        context: ctx.data().clone(),
-                        timestamp: chrono_now(),
-                    };
-                    if let Err(e) = checkpoint.save(&recipe.name) {
-                        warn!("Failed to save checkpoint: {}", e);
-                    }
+                if self.save_checkpoints && !failed && return_to.is_none() {
+                    let mut completed = standing.clone();
+                    completed.extend(completed_ids(&step_results[since_return..]));
+                    completed.push(step.id.clone());
+                    save_checkpoint(recipe, completed, &ctx, returns.as_ref());
                 }
 
                 if self.terminal.is_terminal() || audit_failed || (failed && !step.is_nonfatal()) {
@@ -927,10 +1018,58 @@ impl<A: Adapter> RecipeRunner<A> {
                 }
 
                 step_results.push(result);
-                step_idx += 1;
+                let (Some(return_to), Some(returns)) = (return_to, &mut returns) else {
+                    step_idx += 1;
+                    continue;
+                };
+                let (target, left_out) = returns.go_back(step_idx, &return_to.step, &mut ctx);
+                let again: Vec<String> = recipe.steps[target..]
+                    .iter()
+                    .map(|step| step.id.clone())
+                    .collect();
+                for (writer, name) in left_out {
+                    eprintln!(
+                        "recipe recovery: the value of '{}' from step '{}' is not listed under \
+                         persist.context; a resumed run will not have it",
+                        diagnostic_identifier(&name),
+                        diagnostic_identifier(&writer)
+                    );
+                }
+                #[cfg(unix)]
+                if let Some(client) = &self.recovery {
+                    // The step gives its attachment back while the store still
+                    // knows that it started.
+                    drop(recovery_scope);
+                    let path = self.invocation_path.borrow().clone();
+                    if let Err(error) =
+                        client.go_back(path, again.clone(), returns.stored().cloned())
+                    {
+                        step_results.push(recovery_failure(step, error));
+                        success = false;
+                        break;
+                    }
+                }
+                resume_completed.retain(|id| !again.contains(id));
+                standing.extend(completed_ids(&step_results[since_return..]));
+                standing.retain(|id| !again.contains(id));
+                since_return = step_results.len();
+                if self.save_checkpoints {
+                    save_checkpoint(recipe, standing.clone(), &ctx, Some(&*returns));
+                }
+                let pass = ctx.pass().unwrap_or(1);
+                info!(
+                    "Step '{}' returns to step '{}' (pass {pass})",
+                    diagnostic_identifier(&step.id),
+                    diagnostic_identifier(&return_to.step)
+                );
+                self.listener.on_return(&step.id, &return_to.step, pass);
+                step_idx = target;
             }
         }
 
+        if let Some(parent) = &mut parent {
+            parent.settle_as(&ctx);
+        }
         RecipeResult {
             recipe_name: recipe.name.clone(),
             success: success && !self.terminal.is_terminal(),
@@ -938,6 +1077,27 @@ impl<A: Adapter> RecipeRunner<A> {
             context: ctx.to_map(),
             duration: Some(start.elapsed()),
         }
+    }
+
+    /// Take over the returns that an interrupted run of this recipe stored. A
+    /// recipe without a recovery policy stores none: no step of it is restored.
+    /// It asks too, so that a store that cannot take a return stops the recipe
+    /// before its first step and not after the first pass.
+    #[cfg(unix)]
+    fn load_returns(&self, recipe: &Recipe, returns: &mut Returns) -> anyhow::Result<()> {
+        let Some(client) = self.recovery.as_ref().filter(|_| !self.dry_run) else {
+            return Ok(());
+        };
+        let path = self.invocation_path.borrow().clone();
+        let interrupted = client.returns(path.clone())?;
+        if recipe.recovery.as_ref().is_none_or(|p| p.version != 1) {
+            return Ok(());
+        }
+        if !returns.store(interrupted)? {
+            eprintln!("recipe recovery: stored pass dropped, the recipe changed: {path}");
+            client.go_back(path, Vec::new(), None)?;
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -1315,6 +1475,7 @@ impl<A: Adapter> RecipeRunner<A> {
                 output,
                 error: String::new(),
                 duration: Some(step_start.elapsed()),
+                return_to: step.return_to.clone(),
                 ..Default::default()
             };
         }
@@ -1420,6 +1581,7 @@ impl<A: Adapter> RecipeRunner<A> {
                     .and(turn)
                     .filter(|_| has_stand_ins)
                     .map(|turn| turn.entry),
+                return_to: None,
             }
         };
         let failed = |turns: &[AgentTurn], error| {
@@ -1731,6 +1893,18 @@ impl<A: Adapter> RecipeRunner<A> {
 
         // Merge: current context + step-level sub_context overrides
         let mut merged = ctx.to_map();
+        // What a return set to null, and what this step wrote in an earlier
+        // pass, gives way to the child's default, so that the child does not
+        // take its previous decision for a new one.
+        merged.retain(|k, _| !(ctx.gives_way(k) && sub_recipe.context.contains_key(k)));
+        // The child has these from its default or from the step's `context`.
+        let mut parent = ctx.clone();
+        let given = step.sub_context.iter().flat_map(|given| given.keys());
+        for name in sub_recipe.context.keys().chain(given) {
+            if ctx.gives_way(name) {
+                parent.settle(name);
+            }
+        }
         if let Some(ref sub_ctx) = step.sub_context {
             for (k, v) in sub_ctx {
                 let rendered_value = if let Value::String(s) = v {
@@ -1756,7 +1930,7 @@ impl<A: Adapter> RecipeRunner<A> {
         }
         // The child run has the step's program: its own, or the one it inherits.
         let previous_program = self.program.replace(launch.step.agent_binary.clone());
-        let sub_result = self.execute_with_depth(&sub_recipe, Some(merged));
+        let sub_result = self.execute_with_depth(&sub_recipe, Some(merged), &mut parent);
         self.program.replace(previous_program);
         #[cfg(unix)]
         {
@@ -1797,6 +1971,12 @@ impl<A: Adapter> RecipeRunner<A> {
                                 || output.to_lowercase().contains("recovered")) =>
                     {
                         info!("Sub-recipe{label} recovered via agent");
+                        // The child did not end, so what it set in an earlier
+                        // pass is no decision of this one. Other names stay.
+                        let mut names: BTreeSet<_> = names_handed_to_child(step).collect();
+                        let known =
+                            self.names_set_by(&sub_recipe, &mut BTreeSet::new(), &mut names);
+                        ctx.clear_earlier(known.then_some(&names));
                         return Ok(output);
                     }
                     _ => {
@@ -1822,16 +2002,56 @@ impl<A: Adapter> RecipeRunner<A> {
             });
         }
 
-        // Merge sub-recipe context back into parent
+        // Merge sub-recipe context back into parent. A child that counts its
+        // own passes keeps their number to itself.
+        let counts_passes = Returns::new(&sub_recipe).is_some();
         for (k, v) in &sub_result.context {
-            ctx.set(k, v.clone());
+            if ctx.data().get(k) != Some(v) && !(counts_passes && k == PASS_VARIABLE) {
+                ctx.set(k, v.clone());
+            }
         }
+        ctx.settle_as(&parent);
 
         info!(
             "Sub-recipe{label} completed successfully (depth {})",
             current_depth + 1
         );
         Ok(format!("{}", sub_result))
+    }
+
+    /// Collect the names that `recipe` can set in the context of the step that
+    /// starts it, with those of the recipes that it starts. Returns `false` when
+    /// one of these cannot be read, or is named only when its step runs.
+    fn names_set_by(
+        &self,
+        recipe: &Recipe,
+        seen: &mut BTreeSet<String>,
+        names: &mut BTreeSet<String>,
+    ) -> bool {
+        names.extend(recipe.context.keys().cloned());
+        recipe.steps.iter().all(|step| {
+            if let Some(output) = &step.output {
+                names.extend([output.clone(), format!("{output}_answered_by")]);
+            }
+            let Some(name) = &step.recipe else {
+                return true;
+            };
+            names.extend(names_handed_to_child(step));
+            if crate::context::contains_template_expression(name) {
+                return false;
+            }
+            if !seen.insert(name.clone()) {
+                return true;
+            }
+            let child = self.find_recipe_path(name).and_then(|path| {
+                let mut child = RecipeParser::new().parse_file(Path::new(&path)).ok()?;
+                if child.extends.is_some() {
+                    resolve_extends(&mut child, &self.recipe_search_dirs).ok()?;
+                }
+                Some(child)
+            });
+            child.is_some_and(|child| self.names_set_by(&child, seen, names))
+        })
     }
 
     fn describe_sub_recipe_failure(&self, sub_result: &RecipeResult) -> String {
@@ -1891,13 +2111,14 @@ impl<A: Adapter> RecipeRunner<A> {
         &self,
         recipe: &Recipe,
         user_context: Option<HashMap<String, Value>>,
+        parent: &mut RecipeContext,
     ) -> RecipeResult {
         log::debug!(
             "execute_with_depth: recipe='{}', depth={}",
             diagnostic_identifier(&recipe.name),
             self.depth.get()
         );
-        self.run_steps(recipe, user_context)
+        self.run_steps(recipe, user_context, Some(parent))
     }
 
     fn find_recipe_path(&self, name: &str) -> Option<String> {
@@ -2501,6 +2722,50 @@ fn chrono_now() -> String {
     let mins = (secs / 60) % 60;
     let s = secs % 60;
     format!("{:02}:{:02}:{:02}Z", hours, mins, s)
+}
+
+/// Note the names that the members of a parallel group wrote.
+fn note_group(
+    returns: &mut Option<Returns>,
+    start: usize,
+    steps: &[&Step],
+    results: &[StepResult],
+    ctx: &mut RecipeContext,
+) {
+    let Some(returns) = returns else {
+        return;
+    };
+    let before = ctx.clone();
+    for (offset, step) in steps.iter().enumerate() {
+        if let Some(result) = results.iter().find(|result| result.step_id == step.id) {
+            returns.ended(start + offset, result.status, &before, ctx);
+        }
+    }
+}
+
+fn completed_ids(results: &[StepResult]) -> impl Iterator<Item = String> + '_ {
+    results
+        .iter()
+        .filter(|r| r.status == StepStatus::Completed)
+        .map(|r| r.step_id.clone())
+}
+
+fn save_checkpoint(
+    recipe: &Recipe,
+    completed_steps: Vec<String>,
+    ctx: &RecipeContext,
+    returns: Option<&Returns>,
+) {
+    let checkpoint = crate::models::RecipeCheckpoint {
+        recipe_name: recipe.name.clone(),
+        completed_steps,
+        context: ctx.data().clone(),
+        timestamp: chrono_now(),
+        written_by: returns.map(|r| r.written_by(ctx)).unwrap_or_default(),
+    };
+    if let Err(e) = checkpoint.save(&recipe.name) {
+        warn!("Failed to save checkpoint: {}", e);
+    }
 }
 
 #[cfg(unix)]

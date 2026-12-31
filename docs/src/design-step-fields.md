@@ -14,7 +14,7 @@ Every field is optional. A recipe that uses none loads and runs as before, with 
 | --- | --- | --- |
 | `agent_binary` | The program that runs an agent step. Absent or empty: the program of the run. On a `type: recipe` step: the program of the child run. | released |
 | `stand_ins` | Ordered list of maps with optional `agent_binary`, `model`, `effort`. An entry takes the step only after a turn that a usage or rate limit turned away. | released, corrections below |
-| `return_to` | `{step, when}`: after this step, if `when` holds, the run goes on from the named earlier step of the same recipe. | to build |
+| `return_to` | `{step, when}`: after this step, if `when` holds, the run goes on from the named earlier step of the same recipe. | built |
 | `after` | A shell command that runs after the step, and is told how it ended. | to build |
 | `env`, rendered | The values of `env` are rendered against the context. Names keep the `AMPLIHACK_` prefix. | only on a named need |
 
@@ -55,7 +55,7 @@ The order that exists today stays. The new parts are inside the step.
 
 - The target is an earlier step of the same recipe, outside any parallel group. A later or unknown step is refused when the recipe loads.
 - The field may stand on a `type: recipe` step. `when` then reads what the child exported, so a child that decides on a restart ends normally and says so in its output. This is how a decision taken inside a child reaches a return in the parent.
-- **Outputs.** At a return the outputs of every step from the target up to the returning step become null, with what a child recipe exported. The returning step keeps its output, so the earlier steps can read why the run came back.
+- **Outputs.** At a return the outputs of every step from the target up to the returning step become null, with what a child recipe exported. The returning step keeps its output, so the earlier steps can read why the run came back. When the returning step is a recipe step and starts again, what it kept gives way to the defaults of its child, as the names that became null do. A child that writes its decision only when it wants a return would otherwise return for ever.
 - **The pass.** The context holds the number of the pass. A recipe that wants a bound writes it in `when`. The runner adds no bound of its own: every step of every pass counts towards `recursion.max_total_steps`, which ends a loop that does not stop, and a recipe with returns sets that value.
 - **Recovery.** A return drops the stored records and checkpoint entries from the target on. The store holds the latest pass and its number, and a resume in a later pass keeps what that pass had finished. The log and the step results keep the earlier passes.
 - A return starts no new attempt: recipes and tools are those of the running attempt.

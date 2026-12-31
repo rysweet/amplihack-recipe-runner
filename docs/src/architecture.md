@@ -643,8 +643,9 @@ RecipeRunner::execute(recipe, user_context)
   │  │  7. store output in context                                 │
   │  │  8. maybe_auto_stage (git add -A for agent steps)           │
   │  │  9. run_hook(post_step) or run_hook(on_error)               │
-  │  │ 10. write JSONL audit entry                                 │
+  │  │ 10. read return_to.when, then write JSONL audit entry       │
   │  │ 11. fail-fast unless continue_on_error                      │
+  │  │ 12. return_to ──► go on from an earlier step if it held     │
   │  │                                                             │
   │  └─────────────────────────────────────────────────────────────┘
   │
@@ -684,6 +685,14 @@ every step dispatch. `post_step` runs after a successful step. `on_error` runs
 after a failed step. Hook failures are logged but do not abort the recipe.
 A dry run (`--dry-run`) runs no hook; it logs each hook it would have run.
 
+### Returns
+
+`run_steps` walks the steps by index. When a step's `return_to` holds, the index
+goes back to the target. The `return_to` module notes which step wrote which
+context name, so that a return can set the outputs of the steps that run again to
+null. In a run with recovery the writer forgets those steps in one operation, which
+also stores the return for a resume.
+
 ### Execution Listeners
 
 The `ExecutionListener` trait provides real-time progress callbacks:
@@ -693,6 +702,7 @@ trait ExecutionListener {
     fn on_step_start(&self, step_id: &str, step_type: &str);
     fn on_step_complete(&self, result: &StepResult);
     fn on_agent_turn(&self, step_id: &str, turn: &AgentTurn);
+    fn on_return(&self, from: &str, to: &str, pass: u64);
     fn on_output(&self, step_id: &str, line: &str);
 }
 ```

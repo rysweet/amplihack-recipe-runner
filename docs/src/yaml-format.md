@@ -67,6 +67,7 @@ step.
 | `env`               | map of strings  | no       | `{}`    | Agent steps only; `AMPLIHACK_` launch settings added to the agent's environment as written (see below) |
 | `agent_binary`      | string          | no       | —       | Program that runs an agent step, or the child run of a recipe step; rendered as a template (see below) |
 | `stand_ins`         | list of maps, or text | no | —       | Agent steps only; who takes the step next after a usage or rate limit (see below) |
+| `return_to`         | map             | no       | —       | Goes on from an earlier step when a condition holds (see below) |
 | `recipe`            | string          | no       | —       | Sub-recipe name (recipe steps)                           |
 | `recovery_on_failure` | bool            | no       | `false` | Attempt agentic recovery if sub-recipe fails (see below) |
 | `context`           | map             | no       | —       | Context overrides passed to sub-recipe                   |
@@ -727,6 +728,139 @@ and the reason for each stand-in. The log that `--progress` writes has one
 
 With `parse_json`, the repair of an answer goes to the entry that gave it. If that
 entry then meets a limit, the entries after it can take the repair.
+
+## Going Back to an Earlier Step (`return_to`)
+
+`return_to` sends the run back to an earlier step of the same recipe when a
+condition holds. The steps between run again in order:
+
+```yaml
+recursion:
+  max_total_steps: 40
+
+steps:
+  - id: prepare
+    type: bash
+    command: ./prepare.sh
+  - id: work
+    prompt: Do the work.
+  - id: check
+    type: recipe
+    recipe: check
+    return_to:
+      step: prepare
+      when: "check_next == 'again' and recipe_pass < 4"
+```
+
+Both keys are required, and another key is an error when the recipe loads.
+
+- `step` is the id of an earlier step of the same recipe, outside any parallel
+  group. It can be a step inherited through `extends`. An unknown step, a later
+  step, the step itself or a step in a parallel group is an error when the recipe
+  loads. So is `return_to` on a step in a parallel group.
+- `when` is an expression as in [`condition`](conditions.md).
+
+`when` is read last, after the step and after the recipe's `post_step` or
+`on_error` hook. It is read when the step completed, and when it failed and
+`continue_on_error` is set. It is not read for a step that was skipped, that ended
+the run, or that recovery restored. A `when` that cannot be read fails the step, and
+`continue_on_error` applies to that failure.
+
+On a recipe step, `when` reads what the child exported. In the example, the child
+`check` stores `again` in `check_next` and ends normally. A return never leaves a
+child recipe: it names a step of the recipe that holds the field.
+
+### The number of the pass (`recipe_pass`)
+
+In a recipe that has a step with `return_to`, the context name `recipe_pass` holds
+the number of the pass. It is `1` before any return, and each return adds one. The
+runner owns the name there. A value from the recipe's `context`, from the caller,
+from the `output` of a step or from a child recipe is not used.
+
+Each recipe counts its own passes. A child recipe without the field sees the number
+of its parent, as it sees every other name. The number of a child that has the field
+is not exported. In a recipe without the field, whose parents have none either, the
+name is an ordinary one.
+
+### Set `recursion.max_total_steps`
+
+The runner sets no bound of its own on the number of returns. Write one in `when`, as
+the example does. Every step of every pass counts towards
+`recursion.max_total_steps`, and this limit ends a loop that does not stop, with the
+message `Total step limit (40) exceeded`.
+
+A recipe with returns sets this value: high enough for the passes it means to make,
+and low enough to end a loop early. The value of the top recipe counts for the whole
+run. The value in a child recipe is not used when a parent starts it.
+
+### Outputs at a return
+
+At a return the outputs of every step from the target up to the returning step become
+`null`, with the names that a child recipe added or changed. A step that its condition
+skips in the new pass therefore has no output of the earlier one.
+
+Two rules follow for a name that more than one place sets:
+
+- A name whose value was last written by a step before the target keeps that value,
+  also when a step that runs again declares it as its `output`. The earlier step does
+  not run again. A step that sets a name to the value it already has is the last one
+  to write it. A value that the step's `context` hands to a child unchanged does not
+  count as set.
+- A value from the recipe's `context` or from the caller becomes `null` when a step
+  from the target to the one before the returning step declares the name as its
+  `output`, even if that step was skipped. To keep such a value, give it a name that
+  no step in the loop declares.
+
+The returning step keeps its output and what its child exported, so the earlier steps
+can read why the run came back. These become `null` when the step is skipped or fails
+in a later pass.
+
+When a child recipe fails in a later pass and an agent recovers its step
+(`recovery_on_failure`), nothing is exported from the failed child. The names that this
+child can set then become `null`, so `when` does not read the earlier decision again.
+These are the names in its `context`, the outputs of its steps, the names that the step
+hands to it with a new value, and the same of the recipes that it starts. Other names
+that the returning step kept stay as they are. When the child starts a recipe whose name
+is a template, or one that cannot be read, the runner does not know the names, and all
+that the returning step kept become `null`. The same holds for a recovery beneath the
+returning step's child.
+
+When a child recipe starts in a later pass, two kinds of name give way to the default
+in the child's own `context`: a name that a return set to `null`, and a name that the
+same recipe step wrote in an earlier pass. A child, the returning one included, so does
+not take its earlier decision for a new one. The other names of the parent override the
+child's defaults as in the first pass. The same holds for a recipe that the child
+starts in turn, until a step sets the name again.
+
+A name that the returning step kept and for which the child has no default carries over
+into the child. If the child does not write it in the new pass, `when` reads the old
+value again. Give the name of the decision a default in the child's `context`, or let
+the child write it in every pass:
+
+```yaml
+name: check
+context: {check_next: ""}
+```
+
+To hand a returning child what it decided before, although it has a default, name it in
+the step's `context`: `context: {check_next: "{{check_next}}"}`.
+
+### Records, log and recovery
+
+The step results and the audit log hold the steps of every pass. The log that
+`--progress` writes has one `return` event for each return, with the keys `from`, `to`
+and `pass`, the number of the pass that begins. Standard error has a line for it:
+
+```text
+↩ check → prepare (pass 2)
+```
+
+A return makes the steps from the target on run again, whatever their
+`recovery.replay` says. A run that stopped in a later pass is resumed in that pass.
+List the outputs that the recipe needs after a return under `persist.context`. See
+[Durable recovery](https://github.com/rysweet/amplihack-recipe-runner/blob/main/RECOVERY.md#returns-to-an-earlier-step).
+
+A dry run shows the target and the condition, and returns nowhere.
 
 ---
 

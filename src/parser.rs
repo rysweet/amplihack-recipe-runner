@@ -4,6 +4,7 @@
 /// and step-type inference.
 use crate::discovery;
 use crate::models::{LaunchField, Recipe, StepContextMode, StepType, check_launch_value};
+use crate::runner::return_to::validate_returns;
 use crate::runner::sub_recipe_paths::validate_recipe_references;
 use log::{debug, info};
 use serde::de::DeserializeOwned;
@@ -57,6 +58,7 @@ const KNOWN_STEP_FIELDS: &[&str] = &[
     "env",
     "agent_binary",
     "stand_ins",
+    "return_to",
 ];
 
 /// Step fields that were honoured by earlier executors and are now ignored,
@@ -173,7 +175,9 @@ impl RecipeParser {
 
         validate_step_launch_fields(&recipe)?;
 
-        validate_recipe_references(&recipe).map_err(|error| ParseError::Invalid(error.message))?;
+        validate_recipe_references(&recipe)
+            .and_then(|()| validate_returns(&recipe))
+            .map_err(|error| ParseError::Invalid(error.message))?;
 
         if self.emit_field_warnings
             && let Ok(raw) = decode_recipe_document::<serde_yaml::Value>(yaml_content)
@@ -277,6 +281,31 @@ impl RecipeParser {
     pub fn without_field_warnings(self) -> Self {
         Self {
             emit_field_warnings: false,
+        }
+    }
+
+    /// Check every `return_to` of a recipe that has an `extends`, as a run does
+    /// before its first step: a target may be a step of the base.
+    ///
+    /// A base that cannot be read is an error only when the recipe itself holds
+    /// a `return_to`, whose target then stays unknown.
+    pub fn validate_inherited_returns(
+        &self,
+        recipe: &Recipe,
+        search_dirs: &[PathBuf],
+    ) -> Result<(), ParseError> {
+        if recipe.extends.is_none() {
+            return Ok(());
+        }
+        let mut effective = recipe.clone();
+        let resolved =
+            resolve_extends_with_visited(self, &mut effective, search_dirs, &mut HashSet::new());
+        match resolved {
+            Ok(()) => {
+                validate_returns(&effective).map_err(|error| ParseError::Invalid(error.message))
+            }
+            Err(error) if recipe.steps.iter().any(|step| step.return_to.is_some()) => Err(error),
+            Err(_) => Ok(()),
         }
     }
 }
@@ -585,10 +614,16 @@ pub fn resolve_extends(recipe: &mut Recipe, search_dirs: &[PathBuf]) -> Result<(
         "resolve_extends: resolving extends for recipe '{}'",
         crate::models::diagnostic_identifier(&recipe.name)
     );
-    resolve_extends_with_visited(recipe, search_dirs, &mut HashSet::new())
+    resolve_extends_with_visited(
+        &RecipeParser::new(),
+        recipe,
+        search_dirs,
+        &mut HashSet::new(),
+    )
 }
 
 fn resolve_extends_with_visited(
+    parser: &RecipeParser,
     recipe: &mut Recipe,
     search_dirs: &[PathBuf],
     visited: &mut HashSet<String>,
@@ -617,12 +652,11 @@ fn resolve_extends_with_visited(
         ))
     })?;
 
-    let parser = RecipeParser::new();
     let mut parent = parser.parse_file(&parent_path)?;
 
     // Recursively resolve parent's extends before merging
     if parent.extends.is_some() {
-        resolve_extends_with_visited(&mut parent, search_dirs, visited)?;
+        resolve_extends_with_visited(parser, &mut parent, search_dirs, visited)?;
     }
 
     // Merge context: start with parent, child overrides
@@ -705,9 +739,10 @@ mod tests {
         assert!(!error.contains(raw));
         let mut cyclic = recipe;
         let mut visited = HashSet::from([raw.to_string()]);
-        let error = resolve_extends_with_visited(&mut cyclic, &[], &mut visited)
-            .unwrap_err()
-            .to_string();
+        let error =
+            resolve_extends_with_visited(&RecipeParser::new(), &mut cyclic, &[], &mut visited)
+                .unwrap_err()
+                .to_string();
         assert!(
             error.contains(&format!("Circular extends detected: '{escaped}'")),
             "{error}"
@@ -1359,6 +1394,10 @@ steps:
         let step = Step {
             agent_binary: Some("codex".into()),
             stand_ins: Some(serde_json::json!([{"model": "m"}])),
+            return_to: Some(crate::models::ReturnTo {
+                step: "w".into(),
+                when: "true".into(),
+            }),
             recovery: None,
             id: "x".into(),
             step_type: Some(StepType::Bash),

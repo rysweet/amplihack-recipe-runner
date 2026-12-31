@@ -20,6 +20,7 @@ pub fn empty_tree(d: &Descriptor) -> Tree {
         records: vec![],
         repositories: BTreeMap::new(),
         report: Report::fresh(&d.reason),
+        returns: BTreeMap::new(),
     }
 }
 pub fn validate_tree(tree: &Tree) -> Result<()> {
@@ -30,6 +31,16 @@ pub fn validate_tree(tree: &Tree) -> Result<()> {
     ensure!(tree.blockages.len() <= 10_000, "too many blockage records");
     for blockage in &tree.blockages {
         validate_location(blockage)?;
+    }
+    ensure!(tree.returns.len() <= 10_000, "too many stored returns");
+    for (path, stored) in &tree.returns {
+        for entry in &stored.returns {
+            validate_location(&Location {
+                invocation_path: path.clone(),
+                step_id: entry.step.clone(),
+            })?;
+            ensure!(entry.pass > 1, "invalid number of a pass");
+        }
     }
     let mut seen = BTreeSet::new();
     for record in &tree.records {
@@ -136,6 +147,7 @@ impl Store {
                 Ok(previous) => {
                     tree.records = previous.records.clone();
                     tree.repositories = previous.repositories;
+                    tree.returns = previous.returns;
                     candidates = previous.records;
                     tree.report.mode = "resumed".into();
                     tree.report.reason = "usage_limit".into();
@@ -595,6 +607,38 @@ impl Store {
         self.unpublished = true;
         self.publish_changes()
     }
+    /// The run went back to the first of `steps`, which are the steps of the
+    /// recipe at `path` from there to its end. Drop all that is known of them
+    /// and of what they started, so that they run again, and store `returns`.
+    pub fn go_back(
+        &mut self,
+        path: &str,
+        steps: &[String],
+        returns: Option<StoredReturns>,
+    ) -> Result<()> {
+        let prefixes: Vec<_> = steps.iter().map(|id| format!("{path}/{id}/")).collect();
+        let beneath = |p: &str| prefixes.iter().any(|prefix| p.starts_with(prefix));
+        let dropped =
+            |p: &str, id: &str| (p == path && steps.iter().any(|s| s == id)) || beneath(p);
+        let gone = |l: &Location| dropped(&l.invocation_path, &l.step_id);
+        let keep = |r: &Record| !gone(&r.probe.location) && !r.descendants.iter().any(gone);
+        self.candidates.retain(keep);
+        self.tree.records.retain(keep);
+        self.started.retain(|(p, id)| !dropped(p, id));
+        self.invalid.retain(|(p, id)| !dropped(p, id));
+        self.tree.report.restored_steps.retain(|l| !gone(l));
+        self.tree.blockages.retain(|l| !gone(l));
+        self.set_outcome(if self.tree.blockages.is_empty() {
+            Outcome::Running
+        } else {
+            Outcome::UsageLimit
+        });
+        self.tree.returns.retain(|p, _| p != path && !beneath(p));
+        if let Some(returns) = returns {
+            self.tree.returns.insert(path.to_owned(), returns);
+        }
+        self.publish()
+    }
     pub fn retry_subtree(&mut self, prefix: &str) -> Result<()> {
         self.started
             .retain(|(path, _)| !path.starts_with(&format!("{prefix}/")));
@@ -629,6 +673,11 @@ impl Store {
         let before = self.tree.records.len();
         self.tree.records.retain(keep);
         self.unpublished |= self.tree.records.len() != before;
+        let before = self.tree.returns.len();
+        self.tree
+            .returns
+            .retain(|p, _| !prefix.is_empty() && !p.starts_with(&format!("{prefix}/")));
+        self.unpublished |= self.tree.returns.len() != before;
         if prefix.is_empty() {
             self.tree.report = Report::fresh("fresh_requested");
             self.unpublished = true;

@@ -5,7 +5,7 @@
 use crate::condition::{ConditionError, evaluate_condition};
 use regex::Regex;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -162,7 +162,23 @@ fn measure_env_byte_budget() -> usize {
 #[derive(Debug, Clone)]
 pub struct RecipeContext {
     data: HashMap<String, Value>,
+    /// The number of the pass that the runner put in the context: of this
+    /// recipe, or of the recipe that started it.
+    pass: Option<u64>,
+    /// Whether this recipe counts passes itself. Nothing else may then set
+    /// [`PASS_VARIABLE`].
+    counts_passes: bool,
+    /// Names that a return set to null and that nothing has set since.
+    cleared: BTreeSet<String>,
+    /// Names that the running step found, and that nothing has set since. The
+    /// value is true when that step wrote the name itself, in an earlier pass: a
+    /// child recipe with a default for it starts with that.
+    kept: BTreeMap<String, bool>,
 }
+
+/// The context name that holds the number of the pass, in a recipe that has a
+/// step with `return_to`.
+pub(crate) const PASS_VARIABLE: &str = "recipe_pass";
 
 impl RecipeContext {
     pub fn new(initial: HashMap<String, Value>) -> Self {
@@ -170,7 +186,110 @@ impl RecipeContext {
             "RecipeContext::new: initializing with {} keys",
             initial.len()
         );
-        Self { data: initial }
+        Self {
+            data: initial,
+            pass: None,
+            counts_passes: false,
+            cleared: BTreeSet::new(),
+            kept: BTreeMap::new(),
+        }
+    }
+
+    /// Take over what `parent` knows of its passes, for a child recipe that
+    /// starts with the names of `parent`.
+    pub(crate) fn inherit_passes(&mut self, parent: &Self) {
+        self.pass = parent.pass;
+        self.cleared = parent
+            .cleared
+            .iter()
+            .filter(|key| self.data.get(*key) == Some(&Value::Null))
+            .cloned()
+            .collect();
+        self.kept = parent.kept.clone();
+    }
+
+    /// A step starts with `names`. The flag is true for a name that the step
+    /// wrote in an earlier pass.
+    pub(crate) fn keep(&mut self, names: impl IntoIterator<Item = (String, bool)>) {
+        self.kept.extend(names);
+    }
+
+    /// Whether nothing has set `name` since the running step found it.
+    pub(crate) fn is_kept(&self, name: &str) -> bool {
+        self.kept.contains_key(name)
+    }
+
+    /// `name` holds a value like any other from here on.
+    pub(crate) fn settle(&mut self, name: &str) {
+        self.kept.remove(name);
+    }
+
+    /// A child recipe that started with the names of `self` ended with `child`.
+    /// What it set counts as set here, also when the value is the same.
+    pub(crate) fn settle_as(&mut self, child: &Self) {
+        self.kept.retain(|name, _| child.kept.contains_key(name));
+    }
+
+    /// Whether `name` was set since `before`, to the value that it had.
+    pub(crate) fn set_again_since(&self, before: &Self, name: &str) -> bool {
+        before.kept.contains_key(name) && !self.kept.contains_key(name)
+    }
+
+    /// Whether the value of `name` gives way to a child recipe's default: a
+    /// return set it to null, or the running step wrote it in an earlier pass.
+    pub(crate) fn gives_way(&self, name: &str) -> bool {
+        self.cleared.contains(name) || self.kept.get(name) == Some(&true)
+    }
+
+    /// Begin pass `number` of this recipe.
+    pub(crate) fn begin_pass(&mut self, number: u64) {
+        self.pass = Some(number);
+        self.counts_passes = true;
+        self.data.insert(PASS_VARIABLE.to_string(), number.into());
+    }
+
+    /// The number of the pass that the runner put in the context.
+    pub(crate) fn pass(&self) -> Option<u64> {
+        self.pass
+    }
+
+    fn is_own_pass(&self, key: &str) -> bool {
+        self.counts_passes && key == PASS_VARIABLE
+    }
+
+    /// Set `key` to null because the run went back before the step that set it.
+    pub(crate) fn clear(&mut self, key: &str) {
+        if self.is_own_pass(key) {
+            return;
+        }
+        self.set(key, Value::Null);
+        self.cleared.insert(key.to_string());
+    }
+
+    /// Set to null what the running step wrote in an earlier pass and nothing has
+    /// set since. With `among`, only those of its names.
+    pub(crate) fn clear_earlier(&mut self, among: Option<&BTreeSet<String>>) {
+        let kept = self.kept.iter().filter(|(name, earlier)| {
+            **earlier && among.is_none_or(|names| names.contains(name.as_str()))
+        });
+        let names: Vec<String> = kept.map(|(name, _)| name.clone()).collect();
+        for name in names {
+            self.clear(&name);
+        }
+    }
+
+    /// Names that a return set to null and that nothing has set since.
+    pub(crate) fn cleared(&self) -> &BTreeSet<String> {
+        &self.cleared
+    }
+
+    /// Remove a name.
+    pub(crate) fn remove(&mut self, key: &str) {
+        if !self.is_own_pass(key) {
+            self.data.remove(key);
+            self.cleared.remove(key);
+            self.kept.remove(key);
+        }
     }
 
     /// Retrieve a value by key, supporting dot notation for nested access.
@@ -184,9 +303,18 @@ impl RecipeContext {
         Some(current)
     }
 
-    /// Store a value at the top level of the context.
+    /// Store a value at the top level of the context. The number of the pass
+    /// stays as it is in a recipe that counts its passes. A null in place of what
+    /// the running step wrote in an earlier pass is like one that a return set.
     pub fn set(&mut self, key: &str, value: Value) {
         log::debug!("RecipeContext::set: key={:?}", key);
+        if self.is_own_pass(key) {
+            return;
+        }
+        self.cleared.remove(key);
+        if self.kept.remove(key) == Some(true) && value.is_null() {
+            self.cleared.insert(key.to_string());
+        }
         self.data.insert(key.to_string(), value);
     }
 

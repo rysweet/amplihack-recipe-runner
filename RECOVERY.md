@@ -90,6 +90,35 @@ Declare files and other opaque dependencies that a command may read. Dynamic
 external services and undeclared effects cannot be proven compatible: leave
 those steps at `never` or `rebind`. Recovery never rolls back interrupted effects.
 
+## Returns to an earlier step
+
+A step with `return_to` can send the run back to an earlier step of its recipe. The
+return drops the records of every step from the target to the end of the recipe, and
+of everything beneath those steps, in one publication. They run again whatever their
+`replay` says. The step that returns leaves no record of that pass.
+
+The same publication stores the return, for a recipe with a version 1 policy: the
+target, the number of the pass that begins, what the return left different in the
+context, and which step last wrote each name. A resumed run restores the steps before the target as they ran. When it
+comes to the target it applies the stored changes and the number, and then restores
+what the interrupted pass had finished. When a recipe returns to different steps, one
+return is kept for each target that no later return went back past.
+
+A value is stored only when its name is under `persist.context`. The names that a
+return set to null are always stored, without a value. A kept output that is not listed
+is left out, and a warning names the step and the variable.
+
+The number of the pass, `recipe_pass`, needs no permission. The names that `when`
+uses count as inputs of the step, as those in its `condition` do.
+
+A changed recipe definition drops the stored returns of that recipe. The run then
+starts in its first pass, and a line on standard error says so.
+
+When a step of a recoverable run starts another runner, the parent runner keeps the
+store for both. A parent of an older version that does not know `return_to` cannot
+store a return. A recipe with the field then fails before its first step, and the
+error says that the parent may be an older version. Use the same version for both.
+
 ## Storage and delegation
 
 Recovery files live in the admitted private directory, outside disposable

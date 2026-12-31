@@ -1,0 +1,24 @@
+name: Return to an earlier step
+description: Run the candidate CLI on a recipe whose recipe step sends the run back to an earlier step. The order of the steps is compared, a loop that does not stop ends at the total step limit, and a dry run returns nowhere (requires bash, diff, grep and mktemp).
+version: "1.0.0"
+config:
+  timeout: 60000
+  retries: 0
+  parallel: false
+environment:
+  requires: [RECIPE_RUNNER_QA_BINARY]
+agents:
+  - name: cli-agent
+    type: cli
+    config:
+      defaultTimeout: 60000
+steps:
+  - name: Candidate return to an earlier step
+    agent: cli-agent
+    action: execute_command
+    target: bash tests/qa/return-to.sh
+    timeout: 60000
+assertions: []
+metadata:
+  tags: [recipe-runner, return-to]
+  priority: high

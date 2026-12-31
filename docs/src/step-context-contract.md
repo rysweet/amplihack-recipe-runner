@@ -489,7 +489,7 @@ that a process was started with them.
 
 Recovery fingerprints the serialised step definition to decide whether a stored
 record still describes the step in front of it. `context_mode`, `effort`,
-`agent_binary` and `stand_ins` are part of that definition, so adding, changing or
+`agent_binary`, `stand_ins` and `return_to` are part of that definition, so adding, changing or
 removing one on a step changes its fingerprint: on the next resume the stored record no longer matches
 and the step re-executes. Make these edits between runs, not between a failure
 and its resume.
