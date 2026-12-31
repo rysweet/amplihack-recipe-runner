@@ -35,7 +35,7 @@ run() {
     env -i HOME="$fixture" PATH="$fixture/bin:/usr/bin:/bin" TMPDIR="$fixture/tmp" \
         RECIPE_RUNNER_NO_UPDATE_CHECK=1 QA_CALLS="$fixture/calls" \
         "$runner" "$fixture/work/recipe.yaml" -C "$fixture/work" --no-auto-stage \
-        --output-format json "$@" > "$fixture/result.json" 2> "$fixture/stderr"
+        --output-format json "$@" < /dev/null > "$fixture/result.json" 2> "$fixture/stderr"
 }
 
 run --set 'others=[{"agent_binary": "copilot"}]'
