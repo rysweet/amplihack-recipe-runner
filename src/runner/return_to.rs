@@ -228,11 +228,20 @@ impl<'a> Returns<'a> {
         ctx.begin_pass(entry.pass);
     }
 
-    /// The step at `index` starts. What it wrote in an earlier pass has been
-    /// read by the steps before it, so a child recipe need not start with it.
+    /// The step at `index` starts. Mark what is written, so that a name which
+    /// the step sets to the same value is seen too. What the step itself wrote
+    /// in an earlier pass has been read by the steps before it, so a child
+    /// recipe need not start with it.
     pub(super) fn starts(&self, index: usize, ctx: &mut RecipeContext) {
-        let written = self.writers.iter().filter(|(_, writer)| **writer == index);
-        ctx.keep(written.map(|(name, _)| name.clone()));
+        let written = self.writers.iter();
+        ctx.keep(written.map(|(name, writer)| (name.clone(), *writer == index)));
+    }
+
+    /// Take the marks of [`Self::starts`] away, once the step is recorded.
+    pub(super) fn settle(&self, ctx: &mut RecipeContext) {
+        for name in self.writers.keys() {
+            ctx.settle(name);
+        }
     }
 
     /// The step at `index` ended with `status`. Note the names it wrote. When
@@ -253,16 +262,17 @@ impl<'a> Returns<'a> {
             });
             return;
         }
-        for (name, _) in self.writers.iter().filter(|(_, writer)| **writer == index) {
-            ctx.settle(name);
-        }
         let step = &self.recipe.steps[index];
         let mut names = output_names(step, ctx);
         if step.effective_type() == StepType::Recipe {
-            // The context of a child comes back whole. What differs is its own.
+            // The context of a child comes back whole. What differs is its own,
+            // and so is what it set anew to the same value.
             let old = before.data();
-            let changed = ctx.data().iter().filter(|(k, v)| old.get(*k) != Some(v));
-            names.extend(changed.map(|(name, _)| name.clone()));
+            let set = ctx
+                .data()
+                .iter()
+                .filter(|(k, v)| old.get(*k) != Some(v) || ctx.set_again_since(before, k));
+            names.extend(set.map(|(name, _)| name.clone()));
         }
         for name in names {
             self.writers.insert(name, index);

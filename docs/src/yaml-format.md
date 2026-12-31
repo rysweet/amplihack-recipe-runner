@@ -803,7 +803,8 @@ Two rules follow for a name that more than one place sets:
 
 - A name whose value was last written by a step before the target keeps that value,
   also when a step that runs again declares it as its `output`. The earlier step does
-  not run again.
+  not run again. A step that sets a name to the value it already has is the last one
+  to write it.
 - A value from the recipe's `context` or from the caller becomes `null` when a step
   from the target to the one before the returning step declares the name as its
   `output`, even if that step was skipped. To keep such a value, give it a name that

@@ -5,7 +5,7 @@
 use crate::condition::{ConditionError, evaluate_condition};
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -170,9 +170,10 @@ pub struct RecipeContext {
     counts_passes: bool,
     /// Names that a return set to null and that nothing has set since.
     cleared: BTreeSet<String>,
-    /// Names that the running step wrote in an earlier pass and that nothing
-    /// has set since. A child recipe with a default for one starts with that.
-    kept: BTreeSet<String>,
+    /// Names written before the running step started, and that nothing has set
+    /// since. The value is true when that step wrote the name itself, in an
+    /// earlier pass: a child recipe with a default for it starts with that.
+    kept: BTreeMap<String, bool>,
 }
 
 /// The context name that holds the number of the pass, in a recipe that has a
@@ -190,7 +191,7 @@ impl RecipeContext {
             pass: None,
             counts_passes: false,
             cleared: BTreeSet::new(),
-            kept: BTreeSet::new(),
+            kept: BTreeMap::new(),
         }
     }
 
@@ -207,8 +208,9 @@ impl RecipeContext {
         self.kept = parent.kept.clone();
     }
 
-    /// The step that starts wrote `names` in an earlier pass.
-    pub(crate) fn keep(&mut self, names: impl IntoIterator<Item = String>) {
+    /// A step starts after `names` were written: by that step in an earlier
+    /// pass when the flag is true, else by another step.
+    pub(crate) fn keep(&mut self, names: impl IntoIterator<Item = (String, bool)>) {
         self.kept.extend(names);
     }
 
@@ -218,20 +220,20 @@ impl RecipeContext {
     }
 
     /// A child recipe that started with the names of `self` ended with `child`.
-    /// What it set is no longer of an earlier pass, also when the value is the same.
+    /// What it set counts as set here, also when the value is the same.
     pub(crate) fn settle_as(&mut self, child: &Self) {
-        self.kept.retain(|name| child.kept.contains(name));
+        self.kept.retain(|name, _| child.kept.contains_key(name));
     }
 
     /// Whether `name` was set since `before`, to the value that it had.
     pub(crate) fn set_again_since(&self, before: &Self, name: &str) -> bool {
-        before.kept.contains(name) && !self.kept.contains(name)
+        before.kept.contains_key(name) && !self.kept.contains_key(name)
     }
 
     /// Whether the value of `name` gives way to a child recipe's default: a
     /// return set it to null, or the running step wrote it in an earlier pass.
     pub(crate) fn gives_way(&self, name: &str) -> bool {
-        self.cleared.contains(name) || self.kept.contains(name)
+        self.cleared.contains(name) || self.kept.get(name) == Some(&true)
     }
 
     /// Begin pass `number` of this recipe.

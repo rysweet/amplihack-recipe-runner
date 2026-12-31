@@ -873,6 +873,9 @@ impl<A: Adapter> RecipeRunner<A> {
                     continue;
                 }
 
+                if let Some(returns) = &returns {
+                    returns.starts(step_idx, &mut ctx);
+                }
                 let before = ctx.clone();
                 #[cfg(unix)]
                 let recovery_probe = match self.recovery_probe(recipe, step, step_idx, &ctx) {
@@ -890,6 +893,7 @@ impl<A: Adapter> RecipeRunner<A> {
                             crate::recovery::replay::apply(&mut ctx, &record);
                             if let Some(returns) = &mut returns {
                                 returns.ended(step_idx, record.result.status, &before, &mut ctx);
+                                returns.settle(&mut ctx);
                             }
                             self.total_steps
                                 .set(self.total_steps.get() + 1 + record.descendants.len() as u32);
@@ -918,9 +922,6 @@ impl<A: Adapter> RecipeRunner<A> {
                 let _pre_hook_ok =
                     self.run_hook(&recipe.hooks.pre_step, "pre_step", &step.id, &ctx);
 
-                if let Some(returns) = &returns {
-                    returns.starts(step_idx, &mut ctx);
-                }
                 let mut result = self.execute_step(step, &mut ctx);
                 self.total_steps.set(self.total_steps.get() + 1);
                 if let Some(returns) = &mut returns {
@@ -980,6 +981,10 @@ impl<A: Adapter> RecipeRunner<A> {
                     step_results.push(recovery_failure(step, error));
                     success = false;
                     break;
+                }
+
+                if let Some(returns) = &returns {
+                    returns.settle(&mut ctx);
                 }
 
                 // Save checkpoint after each step for resume-on-failure
@@ -1884,7 +1889,9 @@ impl<A: Adapter> RecipeRunner<A> {
         let mut parent = ctx.clone();
         let given = step.sub_context.iter().flat_map(|given| given.keys());
         for name in sub_recipe.context.keys().chain(given) {
-            parent.settle(name);
+            if ctx.gives_way(name) {
+                parent.settle(name);
+            }
         }
         if let Some(ref sub_ctx) = step.sub_context {
             for (k, v) in sub_ctx {

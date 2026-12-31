@@ -554,6 +554,94 @@ steps:
     assert_eq!(host.events(), ["work [again]", "child []"]);
 }
 
+/// A recipe step in the loop that sets a kept value anew owns it from then on,
+/// also when the value is the same.
+#[test]
+fn a_kept_value_that_an_earlier_step_sets_again_is_not_an_old_one() {
+    let host = Host::new();
+    host.recipe(
+        "find",
+        r#"
+name: find
+steps:
+  - {id: f, command: 'if [ {{recipe_pass}} = 1 ]; then echo first; else echo same; fi', output: topic}
+"#,
+    );
+    host.recipe(
+        "check",
+        r#"
+name: check
+context: {topic: none}
+steps:
+  - {id: see, command: 'echo "check {{topic}}" >> "$EVENTS"'}
+  - {id: set, command: echo same, output: topic}
+"#,
+    );
+    for (condition, seen) in [
+        (
+            "recipe_pass < 9",
+            &["check first", "check same", "end same"][..],
+        ),
+        ("recipe_pass == 1", &["check first", "end same"]),
+    ] {
+        let run = host.json(&format!(
+            r#"
+name: parent
+steps:
+  - {{id: find, recipe: find}}
+  - id: check
+    recipe: check
+    condition: {condition}
+    return_to: {{step: find, when: recipe_pass < 2}}
+  - {{id: end, command: 'echo "end {{{{topic}}}}" >> "$EVENTS"'}}
+"#
+        ));
+        assert_eq!(run.code, Some(0), "{condition}: {}", run.stderr);
+        assert_eq!(host.events(), seen, "{condition}");
+    }
+}
+
+/// The same when a resume restores the step that set the value again.
+#[test]
+fn a_kept_value_that_a_restored_step_set_again_is_not_an_old_one() {
+    let host = Host::new();
+    host.recipe(
+        "find",
+        r#"
+name: find
+recovery: {version: 1, persist: {context: [topic], outputs: [f]}}
+steps:
+  - {id: f, command: 'echo find >> "$EVENTS"; if [ {{recipe_pass}} = 1 ]; then echo first; else echo same; fi', output: topic, recovery: {replay: reuse}}
+"#,
+    );
+    host.recipe(
+        "check",
+        r#"
+name: check
+context: {topic: none}
+steps:
+  - {id: see, command: 'echo "check {{topic}}" >> "$EVENTS"'}
+  - {id: set, command: echo same, output: topic}
+"#,
+    );
+    let recipe = r#"
+name: parent
+recovery: {version: 1, persist: {context: [topic], outputs: [find]}}
+steps:
+  - {id: find, recipe: find, recovery: {replay: reuse}}
+  - {id: limit, command: 'if [ {{recipe_pass}} = 2 ] && [ -f "$FLAGS/limit" ]; then echo "You''ve hit your session limit" >&2; exit 1; fi'}
+  - {id: check, recipe: check, return_to: {step: find, when: recipe_pass < 2}}
+"#;
+    host.flag("limit", true);
+    let run = host.attempt("a", recipe);
+    assert_eq!(run.code, Some(1), "{}", run.stderr);
+    assert_eq!(host.events(), ["find", "check first", "find"]);
+    host.flag("limit", false);
+    let run = host.attempt("b", recipe);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(host.events(), ["check same"]);
+}
+
 #[test]
 fn the_runner_owns_the_name_of_the_pass_only_in_a_recipe_with_the_field() {
     let host = Host::new();
