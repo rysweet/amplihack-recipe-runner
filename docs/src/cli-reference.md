@@ -880,9 +880,11 @@ survival of power loss is not guaranteed. Use `--log-dir` when temporary-directo
 ### Diagnostics and failure semantics
 
 After execution, `--output-format json` adds an optional top-level `diagnostic_artifacts` array. Each record
-identifies the bash `step_id` and either an absolute artifact path or a retention problem. Serial, parallel
-and nested failures accumulate in this array, including failures allowed to continue. Runs without
-failed-stdout diagnostics omit the field. Stdout bodies never enter the JSON result.
+identifies the `step_id` and either an absolute artifact path or a retention problem. Serial, parallel
+and nested failures accumulate in this array, including failures allowed to continue. A failing
+[`after`](yaml-format.md#a-command-after-a-step-after) adds a record under the id of its step, which can be
+of any type; when the bash command of that step failed too, its record comes first. A file left by a failing
+hook is not listed. Runs without failed-stdout diagnostics omit the field. Stdout bodies never enter the JSON result.
 
 A retained artifact has one of two lossless path representations:
 

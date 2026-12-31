@@ -798,9 +798,13 @@ told from one that the limit ended. The outcome is then `timed_out`.
 A failing `after` does not change the result of the step: its status, output, error
 and duration stay, and the run goes on. The log has a warning that names the step
 and gives the exit status or the limit. It holds nothing that the command printed.
-Like a hook that fails, a command that fails after it wrote to standard output
-leaves that text in a private file, in the folder of `--log-dir` or in the temporary
-folder.
+When the command could not be started, for example because the output file could not
+be created, the warning gives the cause instead.
+
+A command that fails after it wrote to standard output leaves that text in a private
+file, in the folder of `--log-dir` or in the temporary folder. The run reports the
+path of the file under the id of the step, as for a bash step that fails: see
+[Failed Bash Stdout](cli-reference.md#failed-bash-stdout).
 
 In a run with recovery, a step whose `after` failed is not kept for reuse. A resumed
 run runs the step and its `after` again.

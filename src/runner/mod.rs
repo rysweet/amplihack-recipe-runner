@@ -1452,6 +1452,7 @@ impl<A: Adapter> RecipeRunner<A> {
                 working_dir: &self.working_dir,
                 program: self.program.borrow().as_deref(),
                 terminal: &self.terminal,
+                diagnostics: &self.diagnostic_artifacts,
             }
             .run(step, ctx, ran, &mut result);
         }
@@ -2629,6 +2630,7 @@ impl<A: Adapter> RecipeRunner<A> {
                 working_dir: default_working_dir,
                 program,
                 terminal,
+                diagnostics,
             }
             .run(step, &ctx, &ran, &mut result);
         }

@@ -423,6 +423,75 @@ steps:
 }
 
 #[test]
+fn a_command_that_cannot_be_started_is_reported_with_the_cause() {
+    let host = Host::new();
+    // The output file of `after` has no folder to be created in.
+    let run = host.run(
+        r#"
+name: r
+steps:
+  - id: work
+    command: rm -r "$FLAGS/tmp"; echo made
+    after: echo after >> "$EVENTS"
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(host.events().is_empty());
+    assert_eq!(run.step("work")["status"], "completed");
+    assert_eq!(run.step("work")["output"], "made");
+    let warning = run
+        .stderr
+        .lines()
+        .find(|line| line.contains("after failed for step 'work'"))
+        .unwrap_or_else(|| panic!("no warning: {}", run.stderr));
+    for part in [
+        "it could not be run: Failed to create the output file",
+        "No such file or directory",
+        host.root.join("tmp").to_str().unwrap(),
+    ] {
+        assert!(warning.contains(part), "{warning}");
+    }
+}
+
+#[test]
+fn what_a_failing_command_printed_is_kept_in_a_file_that_the_run_names() {
+    let host = Host::new();
+    host.agent(ANSWERS);
+    let run = host.run(
+        r#"
+name: r
+steps:
+  - id: serial
+    command: echo from the step; exit 1
+    continue_on_error: true
+    after: echo from serial; exit 3
+  - {id: silent, command: 'true', after: exit 3}
+  - {id: agent, prompt: hi, after: echo from agent; exit 3}
+  - {id: grouped, parallel_group: g, command: 'true', after: echo from grouped; exit 3}
+"#,
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let kept: Vec<_> = run.result["diagnostic_artifacts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no files: {}", run.result))
+        .iter()
+        .map(|record| {
+            let text = std::fs::read_to_string(record["path"].as_str().unwrap()).unwrap();
+            (record["step_id"].as_str().unwrap(), text)
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("serial", "from the step\n".to_string()),
+            ("serial", "from serial\n".to_string()),
+            ("agent", "from agent\n".to_string()),
+            ("grouped", "from grouped\n".to_string()),
+        ]
+    );
+}
+
+#[test]
 fn a_step_that_was_not_started_runs_no_command() {
     let host = Host::new();
     let recipe = r#"
