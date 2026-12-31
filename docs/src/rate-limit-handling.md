@@ -26,13 +26,9 @@ same step with bounded exponential backoff before giving up with a clear error.
    per-attempt timeout. Claude/Copilot retain their existing stdout/stderr
    capture. Codex captures bounded diagnostics separately and validates its
    private final-message file; progress output never becomes the result.
-2. **Inspect failures.** On a **non-zero exit**, the runner checks the captured
-   output for rate-limit signals (case-insensitive substring match):
-   - `hit your rate limit`
-   - `reset in`
-   - `rate limit`
-   - `429`
-   - `too many requests`
+2. **Inspect failures.** On a **non-zero exit**, the runner looks for a
+   rate-limit signal, in any letter case. Where it looks depends on the program;
+   see [What counts as a rate limit](#what-counts-as-a-rate-limit).
 3. **Decide.**
    - **No rate-limit signal** → **fail fast** with the existing
      `amplihack <cli> failed (exit N)` error. Authentication errors, bad arguments,
@@ -49,6 +45,51 @@ recipe JSON repair can invoke the adapter again. The timeout applies separately
 to each attempt, not to the entire retry loop. Backoff and repeated attempts
 increase total step duration. Retries can repeat tool calls and other side
 effects; use idempotent operations where possible.
+
+## What counts as a rate limit
+
+### Codex
+
+Only the error that closes the run counts. `codex exec` writes its transcript to
+stderr, with the output of the commands it ran, and prints the error that ends a
+failed turn last, on a line that begins `ERROR: `. Only a token count
+(`tokens used` and a number) may follow it. The runner reads the text after the
+last such line start and ignores everything before it.
+
+The step is started again when that error contains one of these texts:
+
+- `hit your rate limit`
+- `reset in`
+- `rate limit`
+- `429`
+- `too many requests`
+
+These failures are not rate limits:
+
+- A run with no `ERROR: ` line, or one that a signal ended.
+- A spent allowance: a closing error that contains `usage limit`,
+  `usage_limit_exceeded` or `out of credits`, even if it also contains a text from
+  the list above. The step starts once and fails.
+- A rejected working directory (`Not inside a trusted directory ...`).
+
+### Claude, Copilot and other programs
+
+The runner searches stdout and the end of stderr. These phrases count anywhere:
+
+- `hit your rate limit`
+- `rate limit`
+- `too many requests`
+
+Two short texts also occur in paths, ids and ordinary output, so they count only
+with context on the same line:
+
+- `429` counts as a number of its own, straight after a word that ends in `error`,
+  `status`, `code`, `http` or `rejected`, or after an HTTP version. Punctuation may
+  stand between them. `API Error: 429`, `status code 429`, `"code": 429` and
+  `HTTP/1.1 429` count; `src/foo.rs:429:5`, `line 429` and an id that contains
+  `429` do not.
+- `reset in` counts as whole words after `limit` or `quota`, as in
+  `wait for your limit to reset in under a minute`.
 
 ## Backoff policy
 
@@ -158,6 +199,9 @@ recipe-runner-rs smoke.yaml
 |---|---|
 | Claude/Copilot exits `0` | Existing success and output-capture behavior. |
 | Codex exits `0` | Succeeds only after complete stdin delivery, lifecycle cleanup, and final-file validation. Empty final files succeed; missing, unsafe, unreadable, invalid UTF-8, or oversized files fail. |
+| Codex fails with rate-limit text only in its transcript | Not a rate-limit signal; the step starts once and fails. |
+| Codex closes with a spent allowance (usage limit or credits) | Not a rate-limit signal; the step starts once and fails. |
+| Another program fails with `429` or `reset in` without the context above | Not a rate-limit signal; the step starts once and fails. |
 | Non-zero exit, **no** rate-limit signal | Fail fast; Codex reports exit status and a fixed, credential-safe failure classification. Claude/Copilot retain `amplihack <cli> failed (exit N)`. |
 | Non-zero exit **with** rate-limit signal, retries remain | Backoff and retry the same step; Codex logs an attempt warning, while Claude/Copilot retain their existing banner. |
 | Rate-limit signal, retries exhausted | Codex reports the final exit status and rate-limit classification; Claude/Copilot retain the explicit "rate limit persisted after N retries" error. |
@@ -167,10 +211,15 @@ recipe-runner-rs smoke.yaml
 ## FAQ
 
 **Does this retry every failing step?**
-No. Only nonzero-exit failures whose captured diagnostics match a rate-limit
-signal are eligible. Codex stdin, final-file, decoding, and cleanup failures
+No. Only nonzero-exit failures with a rate-limit signal are eligible. For Codex
+the signal must be in the closing error; for the other programs it may be anywhere
+in the captured output, and `429` and `reset in` need context. Codex stdin, final-file, decoding, and cleanup failures
 are not retried merely because diagnostics contain rate-limit text.
 All other non-zero exits fail immediately, exactly as before.
+
+**Is a Codex step at its usage limit started again?**
+No. A short wait does not restore a spent allowance, so the step starts once and
+the failure reaches the caller at once.
 
 **Can it loop forever?**
 No. Executions are bounded to `1 + max_retries`, and `max_retries` is clamped to a

@@ -80,6 +80,40 @@ pub(super) fn trusted_directory_failure(diagnostic: &str) -> Option<&'static str
         .then_some("working directory rejected: not inside a trusted directory; run from the intended existing Git checkout and set the recipe working directory to that checkout")
 }
 
+/// The error a failed `codex exec` ends with: the last `ERROR: ` line of its
+/// stderr, with only the token count after it. Whatever precedes it is the
+/// transcript, where a limit may be text that a command printed.
+fn closing_error(diagnostic: &str) -> Option<&str> {
+    let end = diagnostic.trim_end();
+    let end = match end.rsplit_once("\ntokens used\n") {
+        Some((end, count)) if count.starts_with(|c: char| c.is_ascii_digit()) => end,
+        _ => end,
+    };
+    end.rsplit_once("\nERROR: ").map(|(_, error)| error)
+}
+
+/// Whether a closing error reports a spent allowance, which no short wait
+/// restores, whatever else it says.
+fn spent_allowance(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    ["usage limit", "usage_limit_exceeded", "out of credits"]
+        .iter()
+        .any(|text| error.contains(text))
+}
+
+/// Whether a failed run ended at a rate limit. Only the closing error says so,
+/// and a run that a signal ended has none. A known local trust rejection is
+/// terminal whatever the other lines hold.
+#[cfg(unix)]
+pub(super) fn ended_at_rate_limit(status: std::process::ExitStatus, diagnostic: &str) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal().is_none()
+        && trusted_directory_failure(diagnostic).is_none()
+        && closing_error(diagnostic).is_some_and(|error| {
+            !spent_allowance(error) && crate::adapters::cli_subprocess::is_rate_limit(error)
+        })
+}
+
 // Emit only fixed categories: arbitrary service output may contain credentials or prompts.
 pub(super) fn classify_failure(diagnostic: &str, rate_limited: bool) -> &'static str {
     if let Some(category) = trusted_directory_failure(diagnostic) {
