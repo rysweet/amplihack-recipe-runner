@@ -277,7 +277,7 @@ pub struct Step {
     /// is checked when the step is reached, before anything is launched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_binary: Option<String>,
-    /// Who takes an agent step, in order, after a usage or rate limit.
+    /// Who takes an agent step, in order, when its launch is turned away.
     ///
     /// A list of maps with the optional keys `agent_binary`, `model` and
     /// `effort`, or text that renders to such a list as JSON. Kept as written,
