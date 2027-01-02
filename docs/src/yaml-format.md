@@ -66,7 +66,7 @@ step.
 | `effort`            | string          | no       | —       | Reasoning-effort hint, rendered as a template and passed to the launcher verbatim (see below) |
 | `env`               | map of strings  | no       | `{}`    | Agent steps only; `AMPLIHACK_` launch settings added to the agent's environment as written (see below) |
 | `agent_binary`      | string          | no       | —       | Program that runs an agent step, or the child run of a recipe step; rendered as a template (see below) |
-| `stand_ins`         | list of maps, or text | no | —       | Agent steps only; who takes the step next after a usage or rate limit (see below) |
+| `stand_ins`         | list of maps, or text | no | —       | Agent steps only; who takes the step next when its launch is turned away (see below) |
 | `return_to`         | map             | no       | —       | Goes on from an earlier step when a condition holds (see below) |
 | `after`             | string          | no       | —       | Shell command that runs after this step and is told how it ended (see below) |
 | `recipe`            | string          | no       | —       | Sub-recipe name (recipe steps)                           |
@@ -587,8 +587,9 @@ changed runs again, also when the change was made on the recipe step above it.
 
 ## Stand-ins for a Step (`stand_ins`)
 
-`stand_ins` is an ordered list of who takes an agent step next when a usage or
-rate limit turns the step's own configuration away:
+`stand_ins` is an ordered list of who takes an agent step next when the launch of
+the step's own configuration is turned away, for example by a usage limit, a rate
+limit, a rejected sign-in or a missing program:
 
 ```yaml
 - id: review
@@ -616,10 +617,36 @@ the step names none. In the example the first stand-in is the step's program wit
 `sonnet` and the effort `high`. The second is `copilot` with `gpt-5` and no effort.
 
 The step's own configuration takes the first turn. A stand-in is taken only when
-the turn before it **failed** and the runner reads that failure as one of these:
+the turn before it **failed** and the runner reads that failure as a launch that
+was turned away. It has two readings and tries them in this order.
+
+### The launcher's report
+
+The launcher reports a launch that it turned away with the exit status `83`
+together with a line on standard error:
+
+```
+amplihack.launch.turned_away reason=<reason>[ kind=<kind>][ reset=<instant>]
+```
+
+The launcher writes the reasons `usage_limit`, `rate_limit`, `sign_in_rejected`
+and `program_unavailable`. The next entry takes the step for each of them, and for
+any other word too. The last such line counts. The runner does not look for it on
+standard output.
+
+Neither part is enough alone. A client can end with `83` by itself, so that status
+without the line is an ordinary failure, and so is the line with another status. A
+limit sentence beside either is still read as below.
+
+### Limit sentences
+
+When the launcher reports nothing, the runner reads the text of the failure for
+one of these:
 
 - a usage limit, when the client reports that an allowance is spent;
 - a [rate limit](rate-limit-handling.md#what-counts-as-a-rate-limit).
+
+When both readings apply, the reason of the launcher is the one recorded.
 
 These reports count as a usage limit, in any letter case:
 
@@ -635,15 +662,18 @@ These reports count as a usage limit, in any letter case:
 
 Not every spent allowance is read as a usage limit. A Codex workspace that is out
 of credits, for example, is a general failure and does not give the step to a
-stand-in.
+stand-in, unless the launcher reports the launch as turned away.
 
-Any other failure ends the step. A successful answer that mentions a limit is an
-answer. When every entry meets a limit, the failure of the last one ends the step.
+### What follows a launch
 
-An entry that another can follow is launched once: its first rate limit gives the
-step to the next entry. The last entry makes the
+Any other failure ends the step, and so does an interruption. A successful answer
+that mentions a limit is an answer. When every entry is turned away, the failure of
+the last one ends the step.
+
+An entry that another can follow is launched once: when it is turned away, the next
+entry takes the step. The last entry makes the
 [short retries](rate-limit-handling.md) of a rate limit, as a step without
-`stand_ins` does.
+`stand_ins` does. The launcher's report neither starts nor stops those retries.
 
 Each entry is a fresh session with the same prompt. It starts on the work tree as
 the failed turn left it, which that turn may have changed. Each entry has the
@@ -725,10 +755,12 @@ the output, or the step is not reused.
 
 The [record of the step](step-context-contract.md#step-records) lists every turn
 and the reason for each stand-in. The log that `--progress` writes has one
-`agent_turn` event for each agent launch.
+`agent_turn` event for each agent launch. When a stand-in takes the step, a line on
+standard error gives the reason and says whether it was read from the launcher's
+report or from a limit sentence.
 
 With `parse_json`, the repair of an answer goes to the entry that gave it. If that
-entry then meets a limit, the entries after it can take the repair.
+entry is then turned away, the entries after it can take the repair.
 
 ## A Command After a Step (`after`)
 

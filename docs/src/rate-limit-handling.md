@@ -39,7 +39,9 @@ same step with bounded exponential backoff before giving up with a clear error.
    runner stops and **fails explicitly** — it never loops forever. A step with
    [`stand_ins`](yaml-format.md#stand-ins-for-a-step-stand_ins) makes these
    retries only for its last entry. Any entry before it is launched once, with its
-   own model, and its first rate limit gives the step to the next entry.
+   own model, and its first rate limit gives the step to the next entry. The
+   [launcher's report](yaml-format.md#the-launchers-report) of a launch that it
+   turned away also does, and it never changes the retries of the last entry.
 
 Rate-limit handling bounds executions to `1 + max_retries` per adapter call;
 recipe JSON repair can invoke the adapter again. The timeout applies separately
@@ -209,6 +211,7 @@ recipe-runner-rs smoke.yaml
 | Codex fails with rate-limit text only in its transcript | Not a rate-limit signal; the step starts once and fails. |
 | Codex closes with a spent allowance (usage limit or credits) | Not a rate-limit signal; the step starts once and fails. A usage limit gives the step to its next stand-in. |
 | An entry that a stand-in can follow meets a rate limit | No retry; the next entry takes the step. |
+| The launcher reports that it turned away an entry that a stand-in can follow | No retry; the next entry takes the step, whatever the reason. |
 | Another program fails with `429` or `reset in` without the context above | Not a rate-limit signal; the step starts once and fails. |
 | Non-zero exit, **no** rate-limit signal | Fail fast; Codex reports exit status and a fixed, credential-safe failure classification. Claude/Copilot retain `amplihack <cli> failed (exit N)`. |
 | Non-zero exit **with** rate-limit signal, retries remain | Backoff and retry the same step; Codex logs an attempt warning, while Claude/Copilot retain their existing banner. |

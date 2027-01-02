@@ -2,7 +2,8 @@
 //!
 //! Entry 0 is the step's own configuration and entry `n` is its `n`th stand-in.
 //! An entry gives the step to the next one only when its launch was turned away:
-//! the launcher reported so, or the failure holds a limit sentence. Each entry is a fresh launch with the same prompt and inputs.
+//! the launcher reported so, or the failure holds a limit sentence. Each entry
+//! is a fresh launch with the same prompt and inputs.
 
 use super::{RecipeRunner, ResolvedLaunch, after::Ran};
 use crate::adapters::{

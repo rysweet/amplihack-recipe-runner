@@ -1396,3 +1396,110 @@ fn a_last_entry_that_is_turned_away_ends_the_step_with_its_failure() {
         assert!(error.contains("program_unavailable"), "{error}");
     }
 }
+
+#[test]
+fn a_step_without_stand_ins_fails_as_before_when_its_launch_is_turned_away() {
+    let line = format!("{REPORT_LINE} reason=usage_limit kind=weekly reset=2026-10-18T15:30:00Z\n");
+    let limited = format!("{line}ERROR: 429 Too Many Requests\n");
+    let told = r#"printf '%s %s %s' "$AMPLIHACK_STEP_OUTCOME" "${AMPLIHACK_STEP_EXIT_STATUS-unset}" "$AMPLIHACK_STEP_AGENT_BINARY" > told"#;
+    let tails = |text: &str| {
+        format!("--- stdout (tail) ---\n\n--- stderr (tail) ---\n{text}\n--- stderr-log: <log>")
+    };
+    // The program, its text, the number of its launches and its failure. A
+    // failure of `None` is that of a prompt that was not delivered.
+    for (program, text, launches, failure) in [
+        (
+            "claude",
+            &line,
+            1,
+            Some(format!(
+                "amplihack claude failed (exit 83)\n{}",
+                tails(&line)
+            )),
+        ),
+        (
+            "claude",
+            &limited,
+            3,
+            Some(format!(
+                "amplihack claude failed: rate limit persisted after 2 retries \
+                 (3 total attempts, last exit 83)\n{}",
+                tails(&limited)
+            )),
+        ),
+        (
+            "codex",
+            &line,
+            1,
+            Some(
+                "Codex exec failed with status exit status: 83: unclassified service or \
+                 launcher failure; check Codex login, configuration and service availability"
+                    .to_owned(),
+            ),
+        ),
+        (
+            "codex",
+            &limited,
+            3,
+            Some(
+                "Codex exec failed with status exit status: 83: service rate limit; retry \
+                 later or check account quota"
+                    .to_owned(),
+            ),
+        ),
+        ("codex", &line, 1, None),
+    ] {
+        let mut host = Host::new().exits(program, TURNED_AWAY, text);
+        let mut prompt = "hi".to_owned();
+        if failure.is_none() {
+            host = host.leaves_its_prompt(program);
+            prompt = "x".repeat(300_000);
+        }
+        let recipe = json!({"name": "r", "steps": [{
+            "id": "review", "type": "agent", "prompt": prompt, "model": "some-model", "after": told,
+        }]});
+        let run = host.run(
+            &recipe.to_string(),
+            &["--agent-binary", program],
+            &[(RETRIES, "2"), (WAIT, "3600"), (OVERFLOW, "copilot")],
+        );
+        assert!(!run.succeeded());
+        assert_eq!(run.code, Some(1));
+        assert_eq!(host.programs(), vec![program; launches]);
+        for call in 1..=launches {
+            assert!(host.argv(call).contains(&"some-model".to_owned()));
+            assert_eq!(host.env(call)[WAIT], "3600");
+            assert_eq!(host.env(call)[OVERFLOW], "copilot");
+        }
+
+        let mut record = run.step("review").clone();
+        let fields = record.as_object_mut().unwrap();
+        assert!(fields.remove("duration").is_some());
+        let error = fields.remove("error").unwrap();
+        let error = error.as_str().unwrap();
+        let mut status = "83";
+        if let Some(failure) = failure {
+            // Only the path of the kept text is random.
+            let error = match error.split_once("--- stderr-log: ") {
+                Some((text, _)) => format!("{text}--- stderr-log: <log>"),
+                None => error.to_owned(),
+            };
+            assert_eq!(
+                error,
+                format!("Step 'review' failed: agent step failed: {failure}")
+            );
+        } else {
+            assert!(error.contains("Codex stdin"), "{error}");
+            status = "unset";
+        }
+        // The record has these fields and no others.
+        assert_eq!(
+            record,
+            json!({"step_id": "review", "status": "failed", "output": "",
+                   "agent_binary": program, "model": "some-model"})
+        );
+        assert!(hand_over_lines(&run).is_empty());
+        let told = std::fs::read_to_string(host.root.join("work/told")).unwrap();
+        assert_eq!(told, format!("failed {status} {program}"));
+    }
+}

@@ -413,8 +413,13 @@ and omitted entirely when they do not apply:
 
 Each item of `turns` is one agent launch, in order, a repair of an answer
 included. It has `entry` (`0` for the step itself, `1` for its first stand-in),
-`agent_binary`, `model` and `effort`. A stand-in that took the step after a limit
-also has `reason`, which is `usage_limit` or `rate_limit`. For such a step,
+`agent_binary`, `model` and `effort`. A stand-in that took the step also has
+`reason`. After the
+[launcher's report](yaml-format.md#the-launchers-report) it is the word that the
+launcher wrote, such as `usage_limit`, `rate_limit`, `sign_in_rejected` or
+`program_unavailable`, and `kind` and `reset` are there when the report gave them.
+After a [limit sentence](yaml-format.md#limit-sentences) it is `usage_limit` or
+`rate_limit`, without the other two. For a step with stand-ins,
 `agent_binary`, `model` and `effort` of the record are those of the entry whose
 answer was kept, or of the last turn when the step failed:
 

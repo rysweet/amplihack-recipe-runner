@@ -61,8 +61,8 @@ struct ResolvedLaunch {
     step: AgentTurn,
     /// Whether the step itself names its program, rather than inherits it.
     names_program: bool,
-    /// Who takes the step next when it is turned away. Empty for any step that is not
-    /// an agent step.
+    /// Who takes the step next when its launch is turned away. Empty for any
+    /// step that is not an agent step.
     stand_ins: Vec<AgentTurn>,
     context_mode: Option<StepContextMode>,
     /// The step's `env` map (#228), as written and never rendered. Empty for

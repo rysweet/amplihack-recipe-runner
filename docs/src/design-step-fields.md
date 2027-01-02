@@ -13,7 +13,7 @@ Every field is optional. A recipe that uses none loads and runs as before, with 
 | Field (on a step) | Meaning | State |
 | --- | --- | --- |
 | `agent_binary` | The program that runs an agent step. Absent or empty: the program of the run. On a `type: recipe` step: the program of the child run. | released |
-| `stand_ins` | Ordered list of maps with optional `agent_binary`, `model`, `effort`. An entry takes the step only after a turn that a usage or rate limit turned away. | released, corrections below |
+| `stand_ins` | Ordered list of maps with optional `agent_binary`, `model`, `effort`. An entry takes the step only after a launch that was turned away. | released, corrections below |
 | `return_to` | `{step, when}`: after this step, if `when` holds, the run goes on from the named earlier step of the same recipe. | built |
 | `after` | A shell command that runs after the step, and is told how it ended. | built |
 | `env`, rendered | The values of `env` are rendered against the context. Names keep the `AMPLIHACK_` prefix. | only on a named need |
@@ -44,11 +44,11 @@ The order that exists today stays. The new parts are inside the step.
 ## `stand_ins`: corrections to the released form
 
 - **Every limit message counts.** The weekly, five-hour, model and spend limit sentences of Claude and the usage limit sentence of Codex are read as limits. A step with stand-ins switches the launcher's wait off for each entry that another can follow, so a sentence that is not recognised fails the step where the same step without stand-ins would have waited.
-- **One status from the launcher.** The phrases are then replaced by one documented exit status of the launcher that means "this launch was turned away": by a limit, or because the turn never began (the program is missing, the sign-in was rejected). The launcher already knows the phrases, and two lists in two repositories drift apart.
+- **One status from the launcher.** The launcher has one documented exit status, `83`, that together with a line on standard error means "this launch was turned away": by a limit, or because the turn never began (the program is missing, the sign-in was rejected). The runner reads that report first. The phrases serve only a launcher that does not report, since two lists in two repositories drift apart.
 - **No inheritance across programs.** An entry that names another program than the step's inherits neither `model` nor `effort`: no value means that program's default. An entry for the same program inherits both, as now.
 - **No short retries before a stand-in.** An entry that another can follow goes on at the first rate limit. The last entry retries as a step without stand-ins does.
 - **A reported limit is cleared** before the next entry starts, so that a stand-in's ordinary failure is not recorded as a run stopped by a limit.
-- **A rate limit is read narrowly for every program**: a `429` in ordinary output is no rate limit. For the programs other than Codex the phrases `rate limit` and `too many requests` are still searched for in the whole output of a failed step, until the launcher reports a turned-away launch by its exit status.
+- **A rate limit is read narrowly for every program**: a `429` in ordinary output is no rate limit. For the programs other than Codex the phrases `rate limit` and `too many requests` are still searched for in the whole output of a failed step, when the launcher does not report a turned-away launch.
 - **Documented:** each entry has the step's whole `timeout`; a stand-in starts with the same prompt on a work tree that the failed turn may have changed; everything the agent starts inherits the switched-off wait.
 
 ## `return_to`
