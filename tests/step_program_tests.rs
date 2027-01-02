@@ -23,15 +23,17 @@ const PROGRAM: &str = "AMPLIHACK_AGENT_BINARY";
 
 /// Call `n` writes `argv-<n>` (NUL-separated), `env-<n>` and `stdin-<n>`.
 /// The files `fail-<program>[-<model>]` and `answer-<program>[-<model>]`
-/// choose the outcome; without one the answer is `from <program>`. A script
-/// `report-<program>` runs before the outcome, with the call's environment.
+/// choose the outcome; without one the answer is `from <program>`. A failure
+/// has the status in `status-<...>`, or 1, and first prints `stdout-<...>`. A
+/// script `report-<program>` runs before the outcome, with the call's
+/// environment. A program with a file `unread-<program>` leaves its stdin alone.
 const LAUNCHER: &str = r#"#!/bin/sh
 d=$(cd "$(dirname "$0")/.." && pwd)
 n=$(($(cat "$d/count" 2>/dev/null || echo 0) + 1))
 echo "$n" > "$d/count"
 for a in "$@"; do printf '%s\0' "$a"; done > "$d/argv-$n"
 env > "$d/env-$n"
-cat > "$d/stdin-$n"
+[ -f "$d/unread-$1" ] || cat > "$d/stdin-$n"
 program=$1 final= model= prev=
 for a in "$@"; do
   [ "$prev" = --output-last-message ] && final=$a
@@ -42,7 +44,11 @@ if [ -f "$d/report-$program" ]; then
   sh "$d/report-$program" >&2 || { echo "the report failed" >&2; exit 1; }
 fi
 for name in "$program-$model" "$program"; do
-  if [ -f "$d/fail-$name" ]; then cat "$d/fail-$name" >&2; exit 1; fi
+  if [ -f "$d/fail-$name" ]; then
+    if [ -f "$d/stdout-$name" ]; then cat "$d/stdout-$name"; fi
+    cat "$d/fail-$name" >&2
+    exit "$(cat "$d/status-$name" 2>/dev/null || echo 1)"
+  fi
 done
 answer="from $program"
 for name in "$program" "$program-$model"; do
@@ -95,6 +101,24 @@ impl Host {
     /// Calls for `who` (a program, or `<program>-<model>`) fail with `text`.
     fn fails(self, who: &str, text: &str) -> Self {
         std::fs::write(self.root.join(format!("fail-{who}")), text).unwrap();
+        self
+    }
+
+    /// Calls for `who` fail with `text` and the exit status `status`.
+    fn exits(self, who: &str, status: i32, text: &str) -> Self {
+        std::fs::write(self.root.join(format!("status-{who}")), status.to_string()).unwrap();
+        self.fails(who, text)
+    }
+
+    /// Calls for `who` that fail print `text` on standard output first.
+    fn prints(self, who: &str, text: &str) -> Self {
+        std::fs::write(self.root.join(format!("stdout-{who}")), text).unwrap();
+        self
+    }
+
+    /// Calls for `program` end without reading their standard input.
+    fn leaves_its_prompt(self, program: &str) -> Self {
+        std::fs::write(self.root.join(format!("unread-{program}")), "").unwrap();
         self
     }
 
@@ -1075,5 +1099,300 @@ steps:
             .chain(["claude"])
             .collect();
         assert_eq!(host.programs(), expected, "{second}");
+    }
+}
+
+/// The launcher's status for a launch that was turned away.
+const TURNED_AWAY: i32 = 83;
+/// The start of the line that the launcher writes with that status.
+const REPORT_LINE: &str = "amplihack.launch.turned_away";
+
+/// The step went from `program` to its stand-in, each launched once, and the
+/// stand-in's turn is `turn` in the record and in the log.
+fn assert_handed_over(host: &Host, run: &Run, program: &str, turn: Value) {
+    assert!(run.succeeded(), "{}", run.result);
+    assert_eq!(host.programs(), [program, "copilot"]);
+    assert_eq!(run.step("review")["output"], "from copilot");
+    assert_eq!(run.step("review")["turns"][1], turn);
+    let mut logged = run.logged_turns("review")[1].clone();
+    let event = logged.as_object_mut().unwrap();
+    for (key, value) in turn.as_object().unwrap() {
+        assert_eq!(event.remove(key).as_ref(), Some(value), "{key}");
+    }
+    for field in ["reason", "kind", "reset"] {
+        assert!(!event.contains_key(field), "{field} is only in the log");
+    }
+}
+
+/// The lines on which the runner says that a stand-in takes the step.
+fn hand_over_lines(run: &Run) -> Vec<&str> {
+    run.stderr
+        .lines()
+        .filter(|line| line.contains("takes the step"))
+        .collect()
+}
+
+#[test]
+fn a_launch_that_the_launcher_turned_away_gives_the_step_to_the_next_entry() {
+    for program in ["claude", "codex"] {
+        for (fields, turn) in [
+            (
+                "reason=usage_limit kind=weekly reset=2026-10-18T15:30:00Z",
+                json!({"entry": 1, "agent_binary": "copilot", "reason": "usage_limit",
+                       "kind": "weekly", "reset": "2026-10-18T15:30:00Z"}),
+            ),
+            (
+                "reason=usage_limit kind=credits",
+                json!({"entry": 1, "agent_binary": "copilot", "reason": "usage_limit",
+                       "kind": "credits"}),
+            ),
+            (
+                "reason=usage_limit",
+                json!({"entry": 1, "agent_binary": "copilot", "reason": "usage_limit"}),
+            ),
+            (
+                "reason=rate_limit",
+                json!({"entry": 1, "agent_binary": "copilot", "reason": "rate_limit"}),
+            ),
+            (
+                "reason=sign_in_rejected",
+                json!({"entry": 1, "agent_binary": "copilot", "reason": "sign_in_rejected"}),
+            ),
+            (
+                "reason=program_unavailable",
+                json!({"entry": 1, "agent_binary": "copilot", "reason": "program_unavailable"}),
+            ),
+            // A later launcher may have another word and another field.
+            (
+                "reason=quota_moved colour=blue",
+                json!({"entry": 1, "agent_binary": "copilot", "reason": "quota_moved"}),
+            ),
+        ] {
+            let text = format!("starting\n{REPORT_LINE} {fields}\nthe launch ended\n");
+            let host = Host::new().exits(program, TURNED_AWAY, &text);
+            let run = host.run(
+                ONE_STAND_IN,
+                &["--agent-binary", program],
+                &[(RETRIES, "2")],
+            );
+            assert_handed_over(&host, &run, program, turn);
+        }
+    }
+}
+
+#[test]
+fn the_launchers_line_is_found_wherever_it_stands_on_standard_error() {
+    // Far above the end of the text, and beside a byte that is not UTF-8.
+    let mut text = format!("{REPORT_LINE} reason=program_unavailable\n").into_bytes();
+    text.extend(b"\xff\n");
+    text.extend("a further line\n".repeat(1000).bytes());
+    for program in ["claude", "codex"] {
+        let host = Host::new().exits(program, TURNED_AWAY, "");
+        std::fs::write(host.root.join(format!("fail-{program}")), &text).unwrap();
+        let run = host.run(ONE_STAND_IN, &["--agent-binary", program], &[]);
+        assert_handed_over(
+            &host,
+            &run,
+            program,
+            json!({"entry": 1, "agent_binary": "copilot", "reason": "program_unavailable"}),
+        );
+    }
+}
+
+#[test]
+fn the_last_of_several_lines_of_the_launcher_counts() {
+    let host = Host::new().exits(
+        "claude",
+        TURNED_AWAY,
+        &format!(
+            "{REPORT_LINE} reason=usage_limit kind=weekly\n{REPORT_LINE} reason=sign_in_rejected\n\
+             {REPORT_LINE} reason=\n"
+        ),
+    );
+    let run = host.run(ONE_STAND_IN, &[], &[]);
+    assert_handed_over(
+        &host,
+        &run,
+        "claude",
+        json!({"entry": 1, "agent_binary": "copilot", "reason": "sign_in_rejected"}),
+    );
+}
+
+/// A step of Codex with a prompt that no pipe holds whole.
+fn long_prompt() -> String {
+    ONE_STAND_IN.replace("prompt: hi", &format!("prompt: {}", "x".repeat(300_000)))
+}
+
+#[test]
+fn a_codex_launcher_that_ends_before_it_reads_its_prompt_is_turned_away_alike() {
+    let host = Host::new().leaves_its_prompt("codex").exits(
+        "codex",
+        TURNED_AWAY,
+        &format!("{REPORT_LINE} reason=program_unavailable\n"),
+    );
+    let run = host.run(&long_prompt(), &["--agent-binary", "codex"], &[]);
+    assert_handed_over(
+        &host,
+        &run,
+        "codex",
+        json!({"entry": 1, "agent_binary": "copilot", "reason": "program_unavailable"}),
+    );
+}
+
+#[test]
+fn a_codex_prompt_that_is_not_delivered_fails_the_step_without_the_status_or_the_line() {
+    let line = format!("{REPORT_LINE} reason=program_unavailable\n");
+    for (status, text) in [(1, line.as_str()), (TURNED_AWAY, "no such program")] {
+        let host = Host::new()
+            .leaves_its_prompt("codex")
+            .exits("codex", status, text);
+        let run = host.run(&long_prompt(), &["--agent-binary", "codex"], &[]);
+        assert!(!run.succeeded(), "{status} {text}");
+        assert_eq!(host.programs(), ["codex"], "{status} {text}");
+        let error = run.step("review")["error"].as_str().unwrap();
+        assert!(error.contains("Codex stdin"), "{error}");
+    }
+}
+
+#[test]
+fn the_reason_of_the_launcher_is_recorded_when_a_limit_sentence_stands_beside_it() {
+    for (program, sentence) in [
+        ("claude", "429 Too Many Requests"),
+        ("claude", USAGE_LIMIT),
+        ("codex", "ERROR: 429 Too Many Requests"),
+    ] {
+        let host = Host::new().exits(
+            program,
+            TURNED_AWAY,
+            &format!("{REPORT_LINE} reason=sign_in_rejected\n{sentence}\n"),
+        );
+        let run = host.run(
+            ONE_STAND_IN,
+            &["--agent-binary", program],
+            &[(RETRIES, "2")],
+        );
+        assert_handed_over(
+            &host,
+            &run,
+            program,
+            json!({"entry": 1, "agent_binary": "copilot", "reason": "sign_in_rejected"}),
+        );
+    }
+}
+
+#[test]
+fn the_log_says_whether_the_launcher_or_a_limit_sentence_was_read() {
+    let host = Host::new().exits(
+        "claude",
+        TURNED_AWAY,
+        &format!(
+            "{REPORT_LINE} reason=usage_limit kind=week\u{1b}[1mly reset=2026-10-18T15:30:00Z\n"
+        ),
+    );
+    let run = host.run(ONE_STAND_IN, &[], &[]);
+    let lines = hand_over_lines(&run);
+    assert_eq!(lines.len(), 1, "{}", run.stderr);
+    for part in [
+        "usage_limit",
+        "kind=week\\u{1b}[1mly",
+        "reset=2026-10-18T15:30:00Z",
+        "launcher's report",
+    ] {
+        assert!(lines[0].contains(part), "{part} in {}", lines[0]);
+    }
+
+    for (sentence, reason) in [
+        (USAGE_LIMIT, "usage_limit"),
+        ("429 Too Many Requests", "rate_limit"),
+    ] {
+        let host = Host::new().fails("claude", sentence);
+        let run = host.run(ONE_STAND_IN, &[], &[]);
+        let lines = hand_over_lines(&run);
+        assert_eq!(lines.len(), 1, "{}", run.stderr);
+        assert!(lines[0].contains(reason), "{}", lines[0]);
+        assert!(lines[0].contains("limit sentence"), "{}", lines[0]);
+    }
+}
+
+#[test]
+fn a_status_or_a_line_alone_does_not_give_the_step_to_the_next_entry() {
+    let line = format!("{REPORT_LINE} reason=usage_limit\n");
+    for program in ["claude", "codex"] {
+        for (status, stdout, stderr) in [
+            (TURNED_AWAY, "", "the work failed"),
+            (1, "", "the work failed"),
+            (1, "", line.as_str()),
+            // Only standard error holds the launcher's line.
+            (TURNED_AWAY, &format!("text\n{line}text\n"), "failed"),
+            // Not at the start of a line, and without a reason.
+            (TURNED_AWAY, "", &format!("the page says {line}")),
+            (
+                TURNED_AWAY,
+                "",
+                &format!("{REPORT_LINE} reason= kind=weekly\n"),
+            ),
+        ] {
+            let host = Host::new()
+                .exits(program, status, stderr)
+                .prints(program, stdout);
+            let run = host.run(ONE_STAND_IN, &["--agent-binary", program], &[]);
+            assert!(!run.succeeded(), "{status} {stdout} {stderr}");
+            assert_eq!(host.programs(), [program], "{status} {stdout} {stderr}");
+        }
+    }
+}
+
+#[test]
+fn a_limit_sentence_without_the_launchers_line_is_read_whatever_the_status() {
+    for status in [1, 7, TURNED_AWAY] {
+        for (program, text, reason) in [
+            ("claude", USAGE_LIMIT, "usage_limit"),
+            ("claude", "429 Too Many Requests", "rate_limit"),
+            (
+                "codex",
+                "transcript\nERROR: You've hit your usage limit.",
+                "usage_limit",
+            ),
+            (
+                "codex",
+                "transcript\nERROR: 429 Too Many Requests",
+                "rate_limit",
+            ),
+        ] {
+            let host = Host::new().exits(program, status, text);
+            let run = host.run(ONE_STAND_IN, &["--agent-binary", program], &[]);
+            assert_handed_over(
+                &host,
+                &run,
+                program,
+                json!({"entry": 1, "agent_binary": "copilot", "reason": reason}),
+            );
+        }
+    }
+}
+
+#[test]
+fn a_last_entry_that_is_turned_away_ends_the_step_with_its_failure() {
+    let line = |reason: &str| format!("{REPORT_LINE} reason={reason}\n");
+    // The line neither starts the short retries of the last entry nor stops them.
+    for (beside, launches) in [("", 1), ("429 Too Many Requests\n", 3)] {
+        let host = Host::new()
+            .exits("claude", TURNED_AWAY, &line("sign_in_rejected"))
+            .exits(
+                "copilot",
+                TURNED_AWAY,
+                &format!("{}{beside}", line("program_unavailable")),
+            );
+        let run = host.run(ONE_STAND_IN, &[], &[(RETRIES, "2")]);
+        assert!(!run.succeeded());
+        let mut expected = vec!["claude"];
+        expected.extend(vec!["copilot"; launches]);
+        assert_eq!(host.programs(), expected);
+        let record = run.step("review");
+        assert_eq!(record["agent_binary"], "copilot");
+        assert_eq!(record["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(run.reason("review"), Some("sign_in_rejected"));
+        let error = record["error"].as_str().unwrap();
+        assert!(error.contains("program_unavailable"), "{error}");
     }
 }
