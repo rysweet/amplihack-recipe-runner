@@ -6,6 +6,7 @@ use super::group_cleanup::shutdown_bounded;
 pub(super) use super::launcher_cleanup::reap_launcher;
 use super::{
     check_cancellation,
+    diagnostics::UndeliveredPrompt,
     group_anchor::{GroupAnchor, validate_reaper},
 };
 use crate::adapters::{AgentFailure, Ending};
@@ -24,7 +25,7 @@ pub(super) struct OwnedProcess {
     closed: bool,
 }
 fn timed_out(message: &str) -> anyhow::Error {
-    AgentFailure(message.to_string(), Ending::TimedOut).into()
+    AgentFailure(message.to_string(), Ending::TimedOut, None).into()
 }
 impl OwnedProcess {
     #[cfg(all(test, target_os = "linux"))]
@@ -163,17 +164,25 @@ impl OwnedProcess {
                 ))?
             {
                 if offset != envelope.len() {
-                    anyhow::bail!(
-                        "Codex stdin delivery incomplete: {offset}/{} bytes",
-                        envelope.len()
-                    );
+                    let sent = format!("{offset}/{} bytes", envelope.len());
+                    return Err(UndeliveredPrompt::new(
+                        format!("Codex stdin delivery incomplete: {sent}"),
+                        None,
+                    )
+                    .into());
                 }
                 return Ok(status);
             }
             let mut stdin_progress = false;
             if let Some(writer) = stdin.as_mut() {
                 match writer.write(&envelope.as_bytes()[offset..]) {
-                    Ok(0) => anyhow::bail!("Codex stdin write returned zero before completion"),
+                    Ok(0) => {
+                        return Err(UndeliveredPrompt::new(
+                            "Codex stdin write returned zero before completion",
+                            None,
+                        )
+                        .into());
+                    }
                     Ok(count) => {
                         offset += count;
                         stdin_progress = true;
@@ -184,7 +193,11 @@ impl OwnedProcess {
                             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                         ) => {}
                     Err(error) => {
-                        return Err(error).context("Failed to deliver Codex stdin instructions");
+                        return Err(UndeliveredPrompt::new(
+                            "Failed to deliver Codex stdin instructions",
+                            Some(error),
+                        )
+                        .into());
                     }
                 }
                 if offset == envelope.len() {

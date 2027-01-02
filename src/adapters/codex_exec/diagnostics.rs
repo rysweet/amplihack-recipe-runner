@@ -7,6 +7,29 @@ pub(in crate::adapters) struct ExitFailure {
     pub(super) status: std::process::ExitStatus,
     pub rate_limited: bool,
     pub(super) classification: &'static str,
+    pub(super) turned_away: Option<crate::adapters::TurnedAway>,
+}
+
+/// The prompt did not reach the launcher whole. How its process ended is not
+/// part of this failure; only the launcher's report of a launch that it turned
+/// away is kept.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub(super) struct UndeliveredPrompt {
+    message: String,
+    source: Option<std::io::Error>,
+    pub(super) turned_away: Option<crate::adapters::TurnedAway>,
+}
+
+#[cfg(unix)]
+impl UndeliveredPrompt {
+    pub(super) fn new(message: impl Into<String>, source: Option<std::io::Error>) -> Self {
+        Self {
+            message: message.into(),
+            source,
+            turned_away: None,
+        }
+    }
 }
 
 #[cfg(unix)]

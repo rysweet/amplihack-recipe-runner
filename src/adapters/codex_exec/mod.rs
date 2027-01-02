@@ -24,6 +24,7 @@ pub(crate) use cancellation::Interruption;
 #[cfg(unix)]
 pub(super) use cancellation::{Cancellation, check_cancellation};
 pub(super) use diagnostics::ExitFailure;
+use diagnostics::UndeliveredPrompt;
 #[cfg(unix)]
 use diagnostics::{
     DiagnosticReader, USAGE_LIMIT, classify_failure, drain_diagnostics, ended_at_rate_limit,
@@ -92,7 +93,14 @@ fn execute_with_readers(
     // Classify the drained diagnostic before adding cleanup errors, so a
     // nonzero child status remains discoverable even when teardown fails.
     let execution = execution
-        .map_err(|error| {
+        .map_err(|mut error| {
+            // A launcher can turn the launch away before it reads its prompt.
+            // Its status is known now: the shutdown has reaped it.
+            if let Some(failure) = error.downcast_mut::<UndeliveredPrompt>()
+                && let Ok(Some(status)) = process.child.try_wait()
+            {
+                failure.turned_away = super::TurnedAway::reported(&status, &diagnostic);
+            }
             // Early launcher rejection can interrupt stdin delivery. Retain its
             // safe category without replacing the primary error or its type.
             match trust_failure {
@@ -113,6 +121,7 @@ fn execute_with_readers(
                     } else {
                         classify_failure(&diagnostic, rate_limited)
                     },
+                    turned_away: super::TurnedAway::reported(&status, &diagnostic),
                 }
                 .into())
             }
@@ -144,6 +153,17 @@ pub(super) fn retryable(error: &anyhow::Error) -> bool {
 pub(super) fn exit_ending(error: &anyhow::Error) -> Option<super::Ending> {
     let failure = error.downcast_ref::<ExitFailure>()?;
     Some(super::Ending::of(&failure.status))
+}
+
+/// The launcher's report that it turned a Codex launch away, when `error` holds
+/// one.
+pub(super) fn launcher_report(error: &anyhow::Error) -> Option<&super::TurnedAway> {
+    if let Some(failure) = error.downcast_ref::<ExitFailure>() {
+        failure.turned_away.as_ref()
+    } else {
+        let failure = error.downcast_ref::<UndeliveredPrompt>()?;
+        failure.turned_away.as_ref()
+    }
 }
 
 fn combine_result<T>(result: anyhow::Result<T>, cleanup: anyhow::Result<()>) -> anyhow::Result<T> {

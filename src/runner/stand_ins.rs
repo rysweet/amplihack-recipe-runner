@@ -1,19 +1,39 @@
 //! The entries of an agent step, and the turns they take.
 //!
 //! Entry 0 is the step's own configuration and entry `n` is its `n`th stand-in.
-//! An entry gives the step to the next one only when its turn failed on a usage
-//! or rate limit. Each entry is a fresh launch with the same prompt and inputs.
+//! An entry gives the step to the next one only when its launch was turned away:
+//! the launcher reported so, or the failure holds a limit sentence. Each entry is a fresh launch with the same prompt and inputs.
 
 use super::{RecipeRunner, ResolvedLaunch, after::Ran};
 use crate::adapters::{
-    Adapter, AgentLaunch, Ending, OVERFLOW_ENV, OVERFLOW_OFF, USAGE_LIMIT_WAIT_ENV, ending,
-    limit_reason,
+    Adapter, AgentLaunch, Ending, OVERFLOW_ENV, OVERFLOW_OFF, TurnedAway, USAGE_LIMIT_WAIT_ENV,
+    ending, turned_away,
 };
 use crate::context::RecipeContext;
 use crate::models::{
     AgentTurn, LaunchField, check_agent_binary, check_launch_value, diagnostic_identifier,
 };
 use serde_json::Value;
+
+/// Say on standard error who takes the step, why, and what was read.
+fn log_hand_over(step_id: &str, why: &TurnedAway, turn: &AgentTurn, last: usize) {
+    let mut reason = why.reason.clone();
+    for (name, value) in [("kind", &why.kind), ("reset", &why.reset)] {
+        if let Some(value) = value {
+            reason.push_str(&format!(" {name}={value}"));
+        }
+    }
+    eprintln!(
+        "  Step '{}': {}, read from {}; stand-in {} of {last} takes the step \
+         (program {}, model {})",
+        diagnostic_identifier(step_id),
+        diagnostic_identifier(&reason),
+        why.read_from,
+        turn.entry,
+        turn.agent_binary.as_deref().unwrap_or("of the run"),
+        turn.model.as_deref().unwrap_or("not set"),
+    );
+}
 
 /// Resolve a step's `stand_ins`. A key left out takes the value in `step`,
 /// except in an entry that names another program than the step's: a model or an
@@ -93,7 +113,7 @@ pub(super) fn resolve(
 }
 
 impl<A: Adapter> RecipeRunner<A> {
-    /// Launch an agent for a step, and its stand-ins after a limit.
+    /// Launch an agent for a step, and its stand-ins when it is turned away.
     ///
     /// Starts with the entry of the last turn in `ran`, so that a repair of
     /// an answer goes to the entry that gave it. Adds one turn per launch and
@@ -112,7 +132,7 @@ impl<A: Adapter> RecipeRunner<A> {
     ) -> anyhow::Result<String> {
         let last = resolved.stand_ins.len();
         let mut entry = ran.turns.last().map_or(0, |turn| turn.entry);
-        let mut reason = None;
+        let mut why: Option<TurnedAway> = None;
         loop {
             let chosen = match entry {
                 0 => &resolved.step,
@@ -134,21 +154,15 @@ impl<A: Adapter> RecipeRunner<A> {
                     .insert(USAGE_LIMIT_WAIT_ENV.to_string(), "0".to_string());
             }
 
-            let mut turn = AgentTurn {
-                reason,
-                ..chosen.clone()
-            };
+            let mut turn = chosen.clone();
             if turn.agent_binary.is_none() {
                 turn.agent_binary = self.adapter.agent_binary().map(str::to_string);
             }
-            if let Some(reason) = reason {
-                eprintln!(
-                    "  Step '{}': {reason}; stand-in {entry} of {last} takes the step \
-                     (program {}, model {})",
-                    diagnostic_identifier(&launch.step_id),
-                    turn.agent_binary.as_deref().unwrap_or("of the run"),
-                    turn.model.as_deref().unwrap_or("not set"),
-                );
+            if let Some(why) = why {
+                log_hand_over(&launch.step_id, &why, &turn, last);
+                turn.reason = Some(why.reason);
+                turn.kind = why.kind;
+                turn.reset = why.reset;
             }
             self.listener.on_agent_turn(&launch.step_id, &turn);
             ran.turns.push(turn);
@@ -162,8 +176,8 @@ impl<A: Adapter> RecipeRunner<A> {
             };
             ran.process = ending(&error);
             self.terminal.observe(&error);
-            reason = limit_reason(&error);
-            if entry == last || reason.is_none() || self.terminal.is_terminal() {
+            why = turned_away(&error);
+            if entry == last || why.is_none() || self.terminal.is_terminal() {
                 return Err(error);
             }
             #[cfg(unix)]
