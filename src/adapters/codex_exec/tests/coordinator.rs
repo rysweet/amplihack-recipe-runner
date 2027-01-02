@@ -217,6 +217,7 @@ fn combined_cancellation_blocks_continuation_json_repair_and_recovery() {
                     status,
                     rate_limited: true,
                     classification: "service rate limit",
+                    turned_away: None,
                 }
                 .into()),
                 Err(anyhow::anyhow!("reader teardown failed")),

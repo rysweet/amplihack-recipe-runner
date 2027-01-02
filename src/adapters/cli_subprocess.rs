@@ -1915,6 +1915,7 @@ impl CLISubprocessAdapter {
                             return Err(super::AgentFailure(
                                 format!("Agent step timed out after {secs}s (killed pid {pid})"),
                                 super::Ending::TimedOut,
+                                None,
                             )
                             .into());
                         }
@@ -2005,9 +2006,16 @@ impl CLISubprocessAdapter {
             // broken pipe does.
 
             // Non-zero exit: read the stderr tail for diagnostics + detection.
-            let stderr_tail = std::fs::read_to_string(&stderr_file)
+            // The launcher's report is looked for in all of it: a byte that is not
+            // UTF-8, or a long text after the line, must not hide the line.
+            let stderr = std::fs::read(&stderr_file).ok();
+            let report = stderr.as_deref().and_then(|bytes| {
+                super::TurnedAway::reported(&status, &String::from_utf8_lossy(bytes))
+            });
+            let stderr_tail = stderr
+                .and_then(|bytes| String::from_utf8(bytes).ok())
                 .map(|s| crate::safe_tail(&s, 4000).to_string())
-                .unwrap_or_else(|_| String::from("(stderr file unreadable)"));
+                .unwrap_or_else(|| String::from("(stderr file unreadable)"));
 
             // Only retry transient rate-limit failures (#839). Every other
             // failure (auth, logic, missing binary, ...) must fail fast, exactly
@@ -2057,7 +2065,12 @@ impl CLISubprocessAdapter {
                     stderr_tail,
                     stderr_file.display()
                 );
-                return Err(super::PersistentRateLimit(message, super::Ending::of(&status)).into());
+                return Err(super::PersistentRateLimit(
+                    message,
+                    super::Ending::of(&status),
+                    report,
+                )
+                .into());
             }
 
             // Non-rate-limit failure: preserve the existing fail-fast message.
@@ -2069,7 +2082,7 @@ impl CLISubprocessAdapter {
                 stderr_tail,
                 stderr_file.display()
             );
-            return Err(super::AgentFailure(message, super::Ending::of(&status)).into());
+            return Err(super::AgentFailure(message, super::Ending::of(&status), report).into());
         }
     }
 }

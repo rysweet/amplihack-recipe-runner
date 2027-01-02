@@ -1,0 +1,24 @@
+name: A launch that the launcher turned away
+description: Run the candidate CLI with a small launcher that ends with status 83 and its report line. The stand-in takes the step for each reason, and the status or the line alone fails it (requires bash, diff, grep and mktemp).
+version: "1.0.0"
+config:
+  timeout: 120000
+  retries: 0
+  parallel: false
+environment:
+  requires: [RECIPE_RUNNER_QA_BINARY]
+agents:
+  - name: cli-agent
+    type: cli
+    config:
+      defaultTimeout: 120000
+steps:
+  - name: Candidate reading of the launcher's report
+    agent: cli-agent
+    action: execute_command
+    target: bash tests/qa/turned-away.sh
+    timeout: 120000
+assertions: []
+metadata:
+  tags: [recipe-runner, stand-ins, launcher]
+  priority: high

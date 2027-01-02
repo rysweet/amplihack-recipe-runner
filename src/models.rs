@@ -277,7 +277,7 @@ pub struct Step {
     /// is checked when the step is reached, before anything is launched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_binary: Option<String>,
-    /// Who takes an agent step, in order, after a usage or rate limit.
+    /// Who takes an agent step, in order, when its launch is turned away.
     ///
     /// A list of maps with the optional keys `agent_binary`, `model` and
     /// `effort`, or text that renders to such a list as JSON. Kept as written,
@@ -552,25 +552,6 @@ fn deserialize_duration_secs<'de, D: serde::Deserializer<'de>>(
         .transpose()
 }
 
-/// Why a stand-in took an agent step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LimitReason {
-    /// The client reported a spent allowance.
-    UsageLimit,
-    /// A rate limit outlasted the short retries.
-    RateLimit,
-}
-
-impl fmt::Display for LimitReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::UsageLimit => "usage limit",
-            Self::RateLimit => "rate limit",
-        })
-    }
-}
-
 /// One launch of an agent for a step.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentTurn {
@@ -582,9 +563,17 @@ pub struct AgentTurn {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// Why this stand-in was taken. Absent on any other turn.
+    /// Why this stand-in was taken: the word of the launcher's report, or
+    /// `usage_limit` or `rate_limit` after a limit sentence. Absent on any
+    /// other turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<LimitReason>,
+    pub reason: Option<String>,
+    /// The kind of the limit, when the launcher's report named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// When the limit resets, when the launcher's report said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset: Option<String>,
 }
 
 /// Result of executing a single step.

@@ -78,7 +78,7 @@ Run `cargo test` for current test counts.
 | Discovery caching | TTL-based cache for recipe discovery |
 | Parallel step execution | `parallel_group` with `std::thread::scope` |
 | Program of a step | `agent_binary` runs one agent step, or the child run of a recipe step, with another agent program |
-| Stand-ins for a step | `stand_ins` lists who takes an agent step next after a usage or rate limit |
+| Stand-ins for a step | `stand_ins` lists who takes an agent step next when its launch is turned away |
 | Going back to an earlier step | `return_to` runs the recipe again from an earlier step when a condition holds |
 | A command after a step | `after` runs once a step has succeeded, failed or timed out, and is told which |
 | Recipe composition | `extends` for single-level recipe inheritance |

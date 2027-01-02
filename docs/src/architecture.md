@@ -373,9 +373,11 @@ and is where the variables are placed on the child environment.
 `CLISubprocessAdapter` runs a launch that names a program on a copy of itself
 with that program. What each program needs for its launch stays in the adapter.
 The runner's `stand_ins` module holds the order of the turns: it launches the
-step, and after a usage or rate limit the next stand-in. It marks each launch that
-another entry can follow with `can_hand_over`, for which the adapter does not retry
-a rate limit. Before the next entry starts, it clears a usage limit that was
+step, and when that launch is turned away the next stand-in. The adapter reads the
+launcher's report, which is the exit status `83` and a line on standard error, and
+carries it in the type of its error. The limit sentences are read only when there is
+no report. The module marks each launch that another entry can follow with
+`can_hand_over`, for which the adapter does not retry a rate limit. Before the next entry starts, it clears a usage limit that was
 reported to the recovery writer for the step.
 
 ### CLISubprocessAdapter

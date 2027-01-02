@@ -9,7 +9,7 @@ mod test_log;
 pub(crate) use codex_exec::{CleanupFailure, Interruption};
 
 use crate::adapters::env_spill::{MAX_ARG_STRLEN, env_pair_bytes};
-use crate::models::{LimitReason, StepContextMode};
+use crate::models::StepContextMode;
 use std::collections::HashMap;
 use std::fmt;
 
@@ -29,7 +29,7 @@ pub const OVERFLOW_OFF: &str = "off";
 /// A rate limit that outlasted the short retries, and how the last try ended.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub(crate) struct PersistentRateLimit(pub String, pub Ending);
+pub(crate) struct PersistentRateLimit(pub String, pub Ending, pub Option<TurnedAway>);
 
 /// How the process of a step ended.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -50,10 +50,10 @@ impl Ending {
 }
 
 /// A failed agent process. Its text is the whole message, as for an untyped
-/// error; the ending is for the runner alone.
+/// error; the ending and the launcher's report are for the runner alone.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub(crate) struct AgentFailure(pub String, pub Ending);
+pub(crate) struct AgentFailure(pub String, pub Ending, pub Option<TurnedAway>);
 
 /// Whether a signal to stop has reached the runner while an agent step owns the
 /// signals. That step reports it only when it next looks, so a step beside it in
@@ -70,9 +70,9 @@ pub(crate) fn stop_signalled() -> bool {
 pub(crate) fn ending(error: &anyhow::Error) -> Ending {
     if let Some(failure) = error.downcast_ref::<cli_subprocess::BashFailure>() {
         failure.ending
-    } else if let Some(AgentFailure(_, ending)) = error.downcast_ref() {
+    } else if let Some(AgentFailure(_, ending, _)) = error.downcast_ref() {
         *ending
-    } else if let Some(PersistentRateLimit(_, ending)) = error.downcast_ref() {
+    } else if let Some(PersistentRateLimit(_, ending, _)) = error.downcast_ref() {
         *ending
     } else {
         codex_exec::exit_ending(error).unwrap_or_default()
@@ -118,19 +118,85 @@ pub(crate) fn mentions_usage_limit(text: &str) -> bool {
         })
 }
 
-/// The limit that ended a failed agent turn, if one did.
+/// Why an agent turn did not take the step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TurnedAway {
+    pub reason: String,
+    pub kind: Option<String>,
+    pub reset: Option<String>,
+    /// What was read: the launcher's report, or a limit sentence.
+    pub read_from: &'static str,
+}
+
+impl TurnedAway {
+    /// The launcher's exit status for a launch that was turned away.
+    const STATUS: i32 = 83;
+    const LINE: &str = "amplihack.launch.turned_away reason=";
+
+    /// The launcher's report of a launch that it turned away.
+    ///
+    /// A client can end with the same status by itself, so the report is the
+    /// status together with the line on standard error. The last such line
+    /// counts, and a field that is not known here is passed over.
+    fn reported(status: &std::process::ExitStatus, stderr: &str) -> Option<Self> {
+        if status.code() != Some(Self::STATUS) {
+            return None;
+        }
+        stderr.lines().rev().find_map(|line| {
+            let mut words = line.strip_prefix(Self::LINE)?.split(char::is_whitespace);
+            let reason = words.next().filter(|word| !word.is_empty())?;
+            let value = |name: &str| {
+                words
+                    .clone()
+                    .find_map(|word| word.strip_prefix(name))
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            };
+            Some(Self {
+                reason: reason.to_string(),
+                kind: value("kind="),
+                reset: value("reset="),
+                read_from: "the launcher's report",
+            })
+        })
+    }
+
+    fn by_sentence(reason: &str) -> Self {
+        Self {
+            reason: reason.to_string(),
+            kind: None,
+            reset: None,
+            read_from: "a limit sentence",
+        }
+    }
+}
+
+/// Why a failed agent turn leaves the step to the next entry, if it does.
 ///
-/// An interruption or a failed cleanup is never a limit, whatever its text.
-pub(crate) fn limit_reason(error: &anyhow::Error) -> Option<LimitReason> {
+/// The launcher's report comes first. The sentences are for a launcher that
+/// reports nothing. An interruption or a failed cleanup is never a launch that
+/// was turned away, whatever its text.
+pub(crate) fn turned_away(error: &anyhow::Error) -> Option<TurnedAway> {
+    let reported = || {
+        if let Some(AgentFailure(_, _, report)) = error.downcast_ref() {
+            report.clone()
+        } else if let Some(PersistentRateLimit(_, _, report)) = error.downcast_ref() {
+            report.clone()
+        } else {
+            codex_exec::launcher_report(error).cloned()
+        }
+    };
     if error.downcast_ref::<Interruption>().is_some()
         || error.downcast_ref::<CleanupFailure>().is_some()
     {
         None
+    } else if let Some(report) = reported() {
+        Some(report)
     } else if mentions_usage_limit(&format!("{error:#}")) {
-        Some(LimitReason::UsageLimit)
+        Some(TurnedAway::by_sentence("usage_limit"))
     } else if error.downcast_ref::<PersistentRateLimit>().is_some() || codex_exec::retryable(error)
     {
-        Some(LimitReason::RateLimit)
+        Some(TurnedAway::by_sentence("rate_limit"))
     } else {
         None
     }
@@ -241,7 +307,7 @@ pub struct AgentLaunch {
     /// The program for this launch, when the step names or inherits one.
     /// Absent means the adapter's own program.
     pub agent_binary: Option<String>,
-    /// Whether another entry takes the step when this launch meets a limit. An
+    /// Whether another entry takes the step when this launch is turned away. An
     /// adapter then reports a rate limit at once and does not retry it.
     pub can_hand_over: bool,
 }
